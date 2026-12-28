@@ -22,12 +22,13 @@ pma sync --dry-run .                    # 核对拉取和推送的目标远端
 pma doctor --fix --dry-run .            # 查看哪些跟踪关系或远端名称会变更
 pma clean --dry-run .                   # 核对待删除的本地和远端分支
 pma snap create --dry-run .             # 预览 git add . 和快照提交
-pma release patch Cargo.toml --dry-run  # 在 master 上预览补丁发布
+pma release --init --dry-run            # 输出自动发现的版本文件清单（JSON）
+pma release patch --dry-run             # 在 master 上预览版本更新和 Git 操作
 ```
 
 同步、诊断和清理在预览时也可能查询远端。远端不可达时先暂停清理。
-预览发布时，请在仓库根目录指定已有版本文件，避免自动探测失败时创建 `version.txt`。
-`release --init` 即使带上 `--dry-run` 也会创建 `.pma.json`。
+游戏发版时核对 CMake、Android 和 Apple 的版本及构建号。引用变量的配置由构建脚本生成。
+发布时显式指定的文件优先，其次是 `.pma.json` 的 `files`，最后才是自动探测。
 
 ## 执行和汇报
 

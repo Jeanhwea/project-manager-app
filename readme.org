@@ -86,7 +86,38 @@
 #+END_SRC
 
 正式发布会更新文件、提交、打标签并推送到所有远端。加 =--skip-push= 可保留本地提交和标签，跳过推送。
-未指定文件时，pma 优先读取 =.pma.json= 的 =files= 列表，再自动探测。探测不到文件时，即使预览也会创建 =version.txt= 。
+未指定文件时，pma 优先读取 =.pma.json= 的 =files= 列表，再自动探测。未找到版本文件时，正式发布会创建 =version.txt= ，预览不会写入文件。
+
+** 游戏和移动端发版
+
+在游戏仓库中运行以下命令。第一条列出自动探测结果，第二条按项目当前设置预览实际改动。
+
+#+BEGIN_SRC bash
+  pma release --init --dry-run              # 打印 JSON 清单，不创建 .pma.json
+  pma re --dry-run                          # 预览补丁版本和构建号
+  pma re minor CMakeLists.txt --dry-run     # 只预览 CMake 配置的次版本更新
+#+END_SRC
+
+需要固定文件清单时，运行 =pma release --init= 创建 =.pma.json= ，然后编辑 =files= 数组。已有配置不会被覆盖。
+确认预览后，运行 =pma re --skip-push= 在本地发布。打包、签名和上传仍使用游戏自己的构建脚本。
+
+| 平台或引擎 | 常见入口                                  | 版本和构建号                                           |
+|------------+-------------------------------------------+--------------------------------------------------------|
+| Cocos2d-x  | =CMakeLists.txt=                          | =project(... VERSION ...)= 和数字型 =APP_VERSION_CODE= |
+| Android    | =proj.android/app/build.gradle= 或 =app/build.gradle.kts= | =defaultConfig= 内的 =versionName= 和 =versionCode= |
+| Android    | =gradle.properties= 或 =version.properties= | =VERSION_NAME= 和 =VERSION_CODE=                     |
+| Android    | =AndroidManifest.xml=                     | 根元素的 =android:versionName= 和 =android:versionCode= |
+| iOS、macOS | =proj.ios_mac/ios/Info.plist= 或 =proj.ios_mac/mac/Info.plist= | =CFBundleShortVersionString= 和 =CFBundleVersion= |
+| Xcode      | =ios/{}.xcodeproj/project.pbxproj=        | =MARKETING_VERSION= 一致的配置和对应的 =CURRENT_PROJECT_VERSION= |
+| Unity      | =ProjectSettings/ProjectSettings.asset=   | =bundleVersion= 、 =AndroidBundleVersionCode= 和 =buildNumber= 下的 =iPhone= |
+| Godot      | =project.godot=                           | =[application]= 中的 =config/version=                  |
+
+版本变化时，各文件中的固定构建号独立加一。Apple 的点分构建号递增最后一段，如 =1.0= 变为 =1.1= 。
+CMake、Apple 和 Unity 的版本字段只写三段数字，预发布后缀保留在 Git 标签中。
+没有 Git 标签时优先采用项目版本，避免旧的平台模板版本影响计算。
+
+- =tap-tap-car= 的 APK 读取 CMake 的 =APP_VERSION_CODE= 。例如从 =0.2.1= 升到 =0.2.2= 时，构建号从 6 升到 7，独立的 Gradle 和 Apple 配置也会更新。
+- =my-tennis-balls= 只需更新根目录 =CMakeLists.txt= 。原有 CMake 脚本根据 =0.9.7= 生成构建号 9007，pma 保留 Gradle 变量和 plist 模板。
 
 ** 配置和更新
 
