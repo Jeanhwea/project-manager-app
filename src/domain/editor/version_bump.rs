@@ -19,9 +19,9 @@ pub enum BumpType {
 /// 只含 major/minor/patch 的版本号，忽略 semver 的预发布与构建元数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
 }
 
 impl Version {
@@ -30,11 +30,7 @@ impl Version {
         let ver = SemVersion::parse(s.trim()).map_err(|e| {
             super::EditorError::VersionFormatError(format!("Invalid version format: {}", e))
         })?;
-        Ok(Version {
-            major: ver.major as u32,
-            minor: ver.minor as u32,
-            patch: ver.patch as u32,
-        })
+        Ok(Self::from(ver))
     }
 
     /// 从 Git tag 解析版本号，容忍 v 前缀；解析失败返回 None。
@@ -45,24 +41,24 @@ impl Version {
     }
 
     /// 递增指定段并把更低位归零，不修改自身。
-    pub fn bump(&self, bump_type: &BumpType) -> Self {
-        match bump_type {
-            BumpType::Major => Version {
-                major: self.major + 1,
-                minor: 0,
-                patch: 0,
-            },
-            BumpType::Minor => Version {
-                major: self.major,
-                minor: self.minor + 1,
-                patch: 0,
-            },
-            BumpType::Patch => Version {
-                major: self.major,
-                minor: self.minor,
-                patch: self.patch + 1,
-            },
-        }
+    pub fn bump(&self, bump_type: &BumpType) -> super::Result<Self> {
+        let mut next = self.clone();
+        let part = match bump_type {
+            BumpType::Major => {
+                next.minor = 0;
+                next.patch = 0;
+                &mut next.major
+            }
+            BumpType::Minor => {
+                next.patch = 0;
+                &mut next.minor
+            }
+            BumpType::Patch => &mut next.patch,
+        };
+        *part = part.checked_add(1).ok_or_else(|| {
+            super::EditorError::VersionFormatError(format!("版本号 {self} 无法继续递增"))
+        })?;
+        Ok(next)
     }
 
     /// 转成带 v 前缀的 Git tag 字符串。
@@ -80,16 +76,16 @@ impl std::fmt::Display for Version {
 impl From<SemVersion> for Version {
     fn from(v: SemVersion) -> Self {
         Version {
-            major: v.major as u32,
-            minor: v.minor as u32,
-            patch: v.patch as u32,
+            major: v.major,
+            minor: v.minor,
+            patch: v.patch,
         }
     }
 }
 
 impl From<&Version> for SemVersion {
     fn from(v: &Version) -> Self {
-        SemVersion::new(v.major as u64, v.minor as u64, v.patch as u64)
+        SemVersion::new(v.major, v.minor, v.patch)
     }
 }
 
@@ -135,20 +131,32 @@ mod tests {
             patch: 3,
         };
 
-        let bumped = v.bump(&BumpType::Major);
+        let bumped = v.bump(&BumpType::Major).unwrap();
         assert_eq!(bumped.major, 2);
         assert_eq!(bumped.minor, 0);
         assert_eq!(bumped.patch, 0);
 
-        let bumped = v.bump(&BumpType::Minor);
+        let bumped = v.bump(&BumpType::Minor).unwrap();
         assert_eq!(bumped.major, 1);
         assert_eq!(bumped.minor, 3);
         assert_eq!(bumped.patch, 0);
 
-        let bumped = v.bump(&BumpType::Patch);
+        let bumped = v.bump(&BumpType::Patch).unwrap();
         assert_eq!(bumped.major, 1);
         assert_eq!(bumped.minor, 2);
         assert_eq!(bumped.patch, 4);
+    }
+
+    #[test]
+    fn version_numbers_never_truncate_or_wrap() {
+        let version = Version::parse("1.2.4294967295").unwrap();
+        assert_eq!(
+            version.bump(&BumpType::Patch).unwrap().to_tag(),
+            "v1.2.4294967296"
+        );
+        let version = Version::parse("1.2.18446744073709551615").unwrap();
+        assert!(version.bump(&BumpType::Patch).is_err());
+        assert_eq!(version.bump(&BumpType::Minor).unwrap().to_tag(), "v1.3.0");
     }
 
     #[test]

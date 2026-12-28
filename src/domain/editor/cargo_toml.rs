@@ -1,40 +1,24 @@
-//! Cargo.toml 编辑器。
-//! 版本号定位策略：按 TOML section 切分，先找 `[package]`，未命中再找 `[workspace.package]`；
-//! 只在命中的 section 内匹配 `version = "..."`，避免改到 `[dependencies]` 里的依赖版本。
+//! Cargo.toml 编辑器。优先读取包版本，支持由 workspace.package 继承的版本。
 
-use super::{
-    EditorError, FileEditor, Result, VersionLocation, VersionPosition, replace_at_position,
-};
+use super::{EditorError, FileEditor, Result, VersionLocation};
+use toml_edit::{ImDocument, Item};
+
+/// 使用 TOML 值自身的字节范围，保留原引号、注释和其他同名字段。
+pub(super) fn toml_version(content: &str, item: &Item, file: &str) -> Result<VersionLocation> {
+    if let Some(value) = item.as_str()
+        && let Some(raw) = item.span().and_then(|span| content.get(span))
+        && let Some(inner) = raw.get(1..raw.len() - 1)
+        && inner == value
+    {
+        return VersionLocation::literal(content, inner, file);
+    }
+    Err(EditorError::VersionNotFound(format!(
+        "{file} 缺少静态字符串版本号"
+    )))
+}
 
 /// 处理 Cargo.toml 的包版本号，能区分普通包与 workspace 成员。
 pub struct CargoTomlEditor;
-
-impl CargoTomlEditor {
-    fn find_version_position(content: &str) -> Option<VersionPosition> {
-        find_version_in_section(content, "[package]")
-            .or_else(|| find_version_in_section(content, "[workspace.package]"))
-    }
-}
-
-fn find_version_in_section(content: &str, section_header: &str) -> Option<VersionPosition> {
-    let section_start = content.find(section_header)?;
-    // section 到下一个 "\n[" 结束；文件里没有后续 section 时以文件末尾兜底
-    let section_end = content[section_start + section_header.len()..]
-        .find("\n[")
-        .map(|p| section_start + section_header.len() + p)
-        .unwrap_or(content.len());
-
-    let section = &content[section_start..section_end];
-
-    let pattern = regex::Regex::new(r#"version\s*=\s*"([^"]*)""#).ok()?;
-    let caps = pattern.captures(section)?;
-    let version_match = caps.get(1)?;
-
-    Some(VersionPosition {
-        start: section_start + version_match.start(),
-        end: section_start + version_match.end(),
-    })
-}
 
 impl FileEditor for CargoTomlEditor {
     fn name(&self) -> &str {
@@ -49,97 +33,24 @@ impl FileEditor for CargoTomlEditor {
         vec!["Cargo.toml", "src-tauri/Cargo.toml"]
     }
 
-    fn find_version(&self, content: &str) -> Option<VersionPosition> {
-        Self::find_version_position(content)
-    }
-
-    fn parse(&self, content: &str) -> Result<VersionLocation> {
-        let doc = content
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| EditorError::ParseError(format!("Failed to parse Cargo.toml: {}", e)))?;
-
-        let has_package = doc.contains_key("package");
-        let has_workspace = doc.contains_key("workspace");
-
-        let workspace_has_package_version = has_workspace
-            && doc
-                .get("workspace")
-                .and_then(|w| w.as_table())
-                .and_then(|t| t.get("package"))
-                .and_then(|p| p.as_table())
-                .map(|pkg| pkg.contains_key("version"))
-                .unwrap_or(false);
-
-        // 有 [workspace] 但没有 [package] 时是 workspace 根文件；
-        // 只有当它同时带 [workspace.package].version 时才有可改的项目版本号
-        if !has_package && has_workspace {
-            if workspace_has_package_version {
-                let project_version = self.find_version(content);
-                if project_version.is_none() {
-                    return Err(EditorError::VersionNotFound(
-                        "Cargo.toml [workspace.package] section does not have version field"
-                            .to_string(),
-                    ));
-                }
-                return Ok(VersionLocation {
-                    project_version,
-                    is_workspace_root: false,
-                });
-            }
-            return Ok(VersionLocation {
-                project_version: None,
-                is_workspace_root: true,
-            });
+    fn locate(&self, content: &str) -> Result<VersionLocation> {
+        let doc = ImDocument::parse(content)
+            .map_err(|e| EditorError::ParseError(format!("Cargo.toml: {e}")))?;
+        let package = doc.get("package");
+        let workspace = doc.get("workspace");
+        if let Some(item) = package.and_then(|p| p.get("version"))
+            && item.get("workspace").and_then(Item::as_bool) != Some(true)
+        {
+            return toml_version(content, item, self.name());
         }
-
-        if !has_package {
-            return Err(EditorError::VersionNotFound(
-                "Cargo.toml does not have [package] section".to_string(),
-            ));
+        if let Some(item) = workspace.and_then(|w| w.get("package")?.get("version")) {
+            return toml_version(content, item, self.name());
         }
-
-        let project_version = self.find_version(content);
-
-        if project_version.is_none() {
-            return Err(EditorError::VersionNotFound(
-                "Cargo.toml [package] section does not have version field".to_string(),
-            ));
+        if package.is_none() && workspace.is_some() {
+            return Ok(VersionLocation::default());
         }
-
-        Ok(VersionLocation {
-            project_version,
-            is_workspace_root: false,
-        })
-    }
-
-    fn edit(
-        &self,
-        content: &str,
-        location: &VersionLocation,
-        new_version: &str,
-    ) -> Result<String> {
-        // workspace 根没有自己的版本号，改版本交给各成员 crate 自己的 Cargo.toml
-        if location.is_workspace_root {
-            return Err(EditorError::VersionNotFound(
-                "Cargo.toml is a workspace root file, no project version".to_string(),
-            ));
-        }
-
-        if let Some(ref pos) = location.project_version {
-            Ok(replace_at_position(content, pos, new_version))
-        } else {
-            Err(EditorError::VersionNotFound(
-                "Cargo.toml does not have version field".to_string(),
-            ))
-        }
-    }
-
-    fn validate(&self, _original: &str, edited: &str) -> Result<()> {
-        if edited.parse::<toml_edit::DocumentMut>().is_err() {
-            return Err(EditorError::FormatPreservationError(
-                "Cargo.toml format validation failed".to_string(),
-            ));
-        }
-        Ok(())
+        Err(EditorError::VersionNotFound(
+            "Cargo.toml 缺少包版本号".into(),
+        ))
     }
 }

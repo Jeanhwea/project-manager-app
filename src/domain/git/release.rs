@@ -126,11 +126,13 @@ pub fn validate_git_state(
 
     // 基准 tag 可能带 prerelease 后缀（如 v1.2.3-beta），这里只取三段主版本号
     let version = Version::from_tag(&current_tag).unwrap_or_default();
-    let new_version = version.bump(bump_type);
+    let new_version = version.bump(bump_type)?;
     let mut new_tag = new_version.to_tag();
 
     if let Some(pre) = pre_release {
         new_tag = format!("{}-{}", new_tag, pre);
+        // 首次发布可能直接创建 version.txt，没有现有文件可交给编辑器复核。
+        semver::Version::parse(&new_tag[1..])?;
     }
 
     let commit_message = match message {

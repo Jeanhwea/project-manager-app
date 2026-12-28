@@ -1,18 +1,11 @@
-//! Homebrew formula（*.rb）编辑器。
-//! 版本号定位策略：匹配 Ruby 里 `version "x.y.z"` 形式的字面量，取第一次出现的位置。
+//! Homebrew formula 的静态 version 声明。
 
-use super::{EditorError, FileEditor, Result, VersionPosition, extract_version_position};
+use super::project_py::script_version;
+use super::{FileEditor, Result, VersionLocation};
 use std::path::Path;
 
 /// 处理 Homebrew formula 的 version 字段。
 pub struct HomebrewFormulaEditor;
-
-impl HomebrewFormulaEditor {
-    fn find_version_position(content: &str) -> Option<VersionPosition> {
-        let pattern = regex::Regex::new(r#"version\s+"([^"]+)""#).ok()?;
-        extract_version_position(content, &pattern)
-    }
-}
 
 impl FileEditor for HomebrewFormulaEditor {
     fn name(&self) -> &str {
@@ -21,10 +14,6 @@ impl FileEditor for HomebrewFormulaEditor {
 
     fn file_patterns(&self) -> &[&str] {
         &["{parent}.rb"]
-    }
-
-    fn find_version(&self, content: &str) -> Option<VersionPosition> {
-        Self::find_version_position(content)
     }
 
     // formula 文件名随包名变化（{parent}.rb）无法枚举，这里直接按 .rb 扩展名匹配，
@@ -36,14 +25,28 @@ impl FileEditor for HomebrewFormulaEditor {
             .unwrap_or(false)
     }
 
-    fn validate(&self, _original: &str, edited: &str) -> Result<()> {
-        // 空版本号说明替换位置不对或原文被破坏，交给上层报错而不是写出坏文件
-        if edited.contains("version \"\"") {
-            return Err(EditorError::FormatPreservationError(
-                "Homebrew formula version field is empty".to_string(),
-            ));
-        }
-
-        Ok(())
+    fn locate(&self, content: &str) -> Result<VersionLocation> {
+        // 以第一个正文声明的缩进为准，排除 resource 等嵌套块的版本。
+        let indent = content
+            .lines()
+            .find_map(|line| {
+                let entry = line.trim_start();
+                if entry.is_empty()
+                    || entry.starts_with('#')
+                    || entry.starts_with("class ")
+                    || entry.starts_with("require ")
+                    || entry.starts_with("cask ")
+                {
+                    return None;
+                }
+                Some(line.len() - entry.len())
+            })
+            .unwrap_or_default();
+        script_version(
+            content,
+            r#"(?m)^[ \t]*version[ \t]+("[^"\r\n]+"|'[^'\r\n]+')[ \t]*(?:#[^\r\n]*)?\r?$"#,
+            self.name(),
+            indent,
+        )
     }
 }

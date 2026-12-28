@@ -1,9 +1,8 @@
-//! FileEditor trait：所有版本号编辑器统一实现的接口，以及落盘用的辅助函数。
-//! 默认实现（parse / edit / validate）适用于「定位一次版本号再做纯文本替换」的常见情况，
-//! 格式特殊的编辑器（如 Cargo.toml、pyproject.toml）可自行覆盖。
+//! 版本编辑器统一接口。各格式只负责识别字段，改写和复核共用一条路径。
 
 use super::error::{EditorError, Result};
-use super::position::{VersionLocation, VersionPosition, replace_at_position};
+use super::position::{Change, VersionLocation};
+use std::ops::Range;
 use std::path::Path;
 
 /// 一种配置文件的版本号编辑器，要求可跨线程共享。
@@ -12,8 +11,28 @@ pub trait FileEditor: Send + Sync {
     fn name(&self) -> &str;
     /// 该编辑器负责的文件名模式，可含 `{}` / `{parent}` 占位符。
     fn file_patterns(&self) -> &[&str];
-    /// 在文件内容中定位版本号的字节范围，找不到返回 None。
-    fn find_version(&self, content: &str) -> Option<VersionPosition>;
+    /// 在不含 BOM 的正文中定位静态版本和对应的构建号。
+    fn locate(&self, content: &str) -> Result<VersionLocation>;
+
+    /// 文件读取、改写和二次校验始终使用包含原始 BOM 的字节偏移。
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
+        let Some(body) = content.strip_prefix('\u{feff}') else {
+            return self.locate(content);
+        };
+        let mut location = self.locate(body)?;
+        location.shift(content.len() - body.len());
+        Ok(location)
+    }
+
+    /// 自动探测只关心是否有版本号可读。
+    fn find_version(&self, content: &str) -> Option<Range<usize>> {
+        self.parse(content).ok()?.project_version()
+    }
+
+    /// 部分平台只能写入三段数字，预发布后缀和构建元数据保留在 Git 标签中。
+    fn numeric_only(&self) -> bool {
+        false
+    }
 
     /// 自动探测时要去磁盘上找的候选路径，默认等于 file_patterns()。
     fn candidate_files(&self) -> Vec<&str> {
@@ -52,41 +71,19 @@ pub trait FileEditor: Send + Sync {
         })
     }
 
-    /// 解析文件内容并给出版本号位置；没有版本字段时返回 VersionNotFound。
-    fn parse(&self, content: &str) -> Result<VersionLocation> {
-        let project_version = self.find_version(content);
-        if project_version.is_none() {
-            return Err(EditorError::VersionNotFound(format!(
-                "{} does not have version field",
-                self.name()
-            )));
-        }
-        Ok(VersionLocation {
-            project_version,
-            is_workspace_root: false,
-        })
-    }
-
-    /// 按已定位的范围替换版本号，返回改写后的完整内容。
-    fn edit(
-        &self,
-        content: &str,
-        location: &VersionLocation,
-        new_version: &str,
-    ) -> Result<String> {
-        if let Some(ref pos) = location.project_version {
-            Ok(replace_at_position(content, pos, new_version))
+    /// 先生成允许的改动，再用同一个解析器复查结果。校验通过后才能交给发布计划。
+    fn edit(&self, content: &str, new_version: &str) -> Result<String> {
+        semver::Version::parse(new_version)
+            .map_err(|e| EditorError::VersionFormatError(e.to_string()))?;
+        let version = if self.numeric_only() {
+            new_version.split(['-', '+']).next().unwrap_or(new_version)
         } else {
-            Err(EditorError::VersionNotFound(format!(
-                "{} does not have version field",
-                self.name()
-            )))
-        }
-    }
-
-    /// 校验改写结果是否仍是合法的原格式，默认不检查。
-    fn validate(&self, _original: &str, _edited: &str) -> Result<()> {
-        Ok(())
+            new_version
+        };
+        let changes = self.parse(content)?.plan(content, version)?;
+        let edited = Change::apply(content, &changes);
+        self.parse(&edited)?.verify(content, &edited, &changes)?;
+        Ok(edited)
     }
 }
 

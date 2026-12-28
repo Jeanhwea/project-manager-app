@@ -8,10 +8,8 @@ use crate::domain::editor::{
 use std::fs;
 
 fn edit(editor: &dyn FileEditor, source: &str, target: &str) -> String {
-    let location = editor.parse(source).unwrap();
-    let result = editor.edit(source, &location, target).unwrap();
-    let updated = editor.parse(&result).unwrap();
-    assert_eq!(editor.edit(&result, &updated, target).unwrap(), result);
+    let result = editor.edit(source, target).unwrap();
+    assert_eq!(editor.edit(&result, target).unwrap(), result);
     result
 }
 
@@ -88,10 +86,9 @@ fn android_properties_reject_overflow() {
         "VERSION_NAME=1.2.4\r\nVERSION_CODE=9\r\n"
     );
     let source = source.replace("=8", "=2100000000");
-    let location = GameEditor::AndroidProperties.parse(&source).unwrap();
     assert!(
         GameEditor::AndroidProperties
-            .edit(&source, &location, "1.2.4")
+            .edit(&source, "1.2.4")
             .is_err()
     );
 }

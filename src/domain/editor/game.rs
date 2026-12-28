@@ -3,72 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{EditorError, FileEditor, Result, VersionLocation, VersionPosition};
+use super::position::{FieldKind, dotted_number, is_number, range_of};
+use super::{EditorError, FileEditor, Result, VersionLocation};
 use regex::Regex;
 use roxmltree::{Document, ParsingOptions};
-use std::ops::Range;
-
-/// 每个平台独立维护的构建号在原文中的位置。
-pub(super) enum BuildNumber {
-    Android(Range<usize>),
-    Apple(Range<usize>),
-}
-
-impl BuildNumber {
-    fn increment(self, content: &str) -> Result<(Range<usize>, String)> {
-        let (range, max) = match self {
-            Self::Android(range) => (range, 2_100_000_000),
-            Self::Apple(range) => (range, u32::MAX),
-        };
-        let current = &content[range.clone()];
-        // Apple 的构建号允许点分数字，例如 1.0 → 1.1。
-        let start = current.rfind('.').map_or(0, |pos| pos + 1);
-        let next = current[start..]
-            .parse::<u32>()
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .filter(|&n| n <= max)
-            .ok_or_else(|| {
-                EditorError::VersionFormatError(format!(
-                    "构建号 {current} 无法继续递增，请检查发布配置"
-                ))
-            })?;
-        Ok((range.start + start..range.end, next.to_string()))
-    }
-}
-
-/// CMake 和 Apple 的版本字段只写数字部分，预发布后缀仍保留在 Git 标签中。
-pub(super) fn numeric_version(version: &str) -> &str {
-    version.split(['-', '+']).next().unwrap_or(version)
-}
-
-/// 一次处理同一文件里的版本号和构建号，逆序写入以保持原始字节偏移有效。
-pub(super) fn edit_release_fields(
-    content: &str,
-    versions: &[Range<usize>],
-    version: &str,
-    builds: impl IntoIterator<Item = BuildNumber>,
-) -> Result<String> {
-    if versions
-        .iter()
-        .all(|range| &content[range.clone()] == version)
-    {
-        return Ok(content.to_owned());
-    }
-    let mut edits: Vec<_> = versions
-        .iter()
-        .map(|pos| (pos.clone(), version.to_owned()))
-        .collect();
-    for build in builds {
-        edits.push(build.increment(content)?);
-    }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    let mut edited = content.to_owned();
-    for (range, value) in edits {
-        edited.replace_range(range, &value);
-    }
-    Ok(edited)
-}
 
 /// 支持自动识别的游戏和移动端配置格式。
 pub(super) enum GameEditor {
@@ -81,37 +19,53 @@ pub(super) enum GameEditor {
     Godot,
 }
 
-struct Fields {
-    versions: Vec<Range<usize>>,
-    builds: Vec<BuildNumber>,
+// 单个配置块中的重复赋值具有歧义，拒绝猜测哪一处才是最终生效的值。
+fn assign<'a>(slot: &mut Option<&'a str>, value: &'a str) -> Option<()> {
+    if slot.replace(value).is_some() {
+        return None;
+    }
+    Some(())
 }
 
-fn is_number(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn dotted_number(value: &str) -> bool {
-    value.split('.').count() <= 3 && value.split('.').all(is_number)
+fn unquote(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    value
 }
 
 impl GameEditor {
-    fn fields(&self, content: &str) -> Option<Fields> {
+    fn fields(&self, content: &str) -> Option<VersionLocation> {
         let (version, android, apple) = match self {
             Self::Gradle => {
                 let (name, code) = gradle_fields(content)?;
                 (name, code, None)
             }
-            Self::AndroidProperties => (
-                capture(
-                    content,
-                    r"(?m)^[ \t]*VERSION_NAME[ \t]*=[ \t]*([^\s]+)[ \t]*\r?$",
-                )?,
-                capture(
-                    content,
-                    r"(?m)^[ \t]*VERSION_CODE[ \t]*=[ \t]*([0-9]+)[ \t]*\r?$",
-                ),
-                None,
-            ),
+            Self::AndroidProperties => {
+                let (mut name, mut code) = (None, None);
+                let mut continued = false;
+                for line in content.lines() {
+                    // properties 中反斜杠续行的内容属于上一项。
+                    let following = continued;
+                    continued = (line.len() - line.trim_end_matches('\\').len()) % 2 == 1;
+                    if following || continued {
+                        continue;
+                    }
+                    if let Some((key, value)) = line.split_once('=') {
+                        match key.trim() {
+                            "VERSION_NAME" => assign(&mut name, value.trim())?,
+                            "VERSION_CODE" => assign(&mut code, value.trim())?,
+                            _ => {}
+                        }
+                    }
+                }
+                (name?, code, None)
+            }
             Self::AndroidManifest => {
                 let doc = Document::parse(content).ok()?;
                 let root = doc.root_element();
@@ -119,169 +73,254 @@ impl GameEditor {
                     return None;
                 }
                 let attr = |name| {
-                    root.attribute_node(("http://schemas.android.com/apk/res/android", name))
-                        .map(|a| a.range_value())
+                    let attr = root
+                        .attribute_node(("http://schemas.android.com/apk/res/android", name))?;
+                    content.get(attr.range_value())
                 };
                 (attr("versionName")?, attr("versionCode"), None)
             }
             Self::Plist => {
-                // Apple 的 XML plist 含标准 DOCTYPE。仅读取根字典，避免改到嵌套的扩展配置。
-                let doc = Document::parse_with_options(
-                    content,
-                    ParsingOptions {
-                        allow_dtd: true,
-                        ..Default::default()
-                    },
-                )
-                .ok()?;
-                let dict = doc.root_element().first_element_child()?;
-                if !doc.root_element().has_tag_name("plist") || !dict.has_tag_name("dict") {
-                    return None;
-                }
-                let value = |key: &str| {
-                    let node = dict
-                        .children()
-                        .find(|n| n.has_tag_name("key") && n.text() == Some(key))?
-                        .next_sibling_element()?;
-                    if !node.has_tag_name("string") && !node.has_tag_name("integer") {
-                        return None;
-                    }
-                    let text = node.first_child()?.range();
-                    let raw = &content[text.clone()];
-                    let start = text.start + raw.len() - raw.trim_start().len();
-                    Some(start..start + raw.trim().len())
-                };
-                (
-                    value("CFBundleShortVersionString")?,
-                    None,
-                    value("CFBundleVersion"),
-                )
+                let (version, build) = plist_fields(content)?;
+                (version, None, build)
             }
             Self::Xcode => return xcode_fields(content),
-            Self::Unity => (
-                capture(
-                    content,
-                    r#"(?m)^[ \t]*bundleVersion:[ \t]*["']?([0-9.]+)["']?[ \t]*\r?$"#,
-                )?,
-                capture(
-                    content,
-                    r"(?m)^[ \t]*AndroidBundleVersionCode:[ \t]*([0-9]+)[ \t]*\r?$",
-                ),
-                capture(
-                    content,
-                    r#"(?m)^[ \t]*buildNumber:[ \t]*\r?\n(?:[ \t]+[^\r\n]+\r?\n)*?[ \t]+iPhone:[ \t]*["']?([0-9.]+)["']?[ \t]*\r?$"#,
-                ),
-            ),
-            Self::Godot => (
-                capture(
-                    content,
-                    r#"(?m)^\[application\][ \t]*\r?\n(?:[^\[\r\n][^\r\n]*\r?\n|\r?\n)*?config/version[ \t]*=[ \t]*"([^"]+)""#,
-                )?,
-                None,
-                None,
-            ),
+            Self::Unity => unity_fields(content)?,
+            Self::Godot => {
+                let mut application = false;
+                let mut version = None;
+                for line in content.lines() {
+                    let line = line.split(';').next()?.trim();
+                    if line.starts_with('[') {
+                        application = line == "[application]";
+                    } else if application
+                        && let Some((key, value)) = line.split_once('=')
+                        && key.trim() == "config/version"
+                    {
+                        assign(
+                            &mut version,
+                            value.trim().strip_prefix('"')?.strip_suffix('"')?,
+                        )?;
+                    }
+                }
+                (version?, None, None)
+            }
         };
         // 如 @TENNIS_VERSION@、$(MARKETING_VERSION) 或 Gradle 变量都由上游生成。
-        let value = &content[version.clone()];
-        if !dotted_number(value) && semver::Version::parse(value).is_err() {
+        if !dotted_number(version) && semver::Version::parse(version).is_err() {
             return None;
         }
-        let mut builds = Vec::new();
-        if let Some(range) = android.filter(|r| is_number(&content[r.clone()])) {
-            builds.push(BuildNumber::Android(range));
+        let mut location = VersionLocation::single(range_of(content, version)?);
+        if let Some(code) = android.filter(|s| is_number(s)) {
+            location.push(FieldKind::Android, range_of(content, code)?);
         }
-        if let Some(range) = apple.filter(|r| dotted_number(&content[r.clone()])) {
-            builds.push(BuildNumber::Apple(range));
+        if let Some(code) = apple.filter(|s| dotted_number(s)) {
+            location.push(FieldKind::Apple, range_of(content, code)?);
         }
-        Some(Fields {
-            versions: vec![version],
-            builds,
-        })
+        Some(location)
     }
 }
 
-// Xcode 会为 Debug 和 Release 重复配置版本。只同步版本一致的目标，保留不相关的构建设置。
-fn xcode_fields(content: &str) -> Option<Fields> {
-    let settings = Regex::new(r"(?s)\bbuildSettings\s*=\s*\{(.*?)\};").unwrap();
-    let marketing =
-        Regex::new(r#"(?m)^[ \t]*MARKETING_VERSION\s*=\s*"?([0-9.]+)"?\s*;"#).unwrap();
-    let build =
-        Regex::new(r#"(?m)^[ \t]*CURRENT_PROJECT_VERSION\s*=\s*"?([0-9.]+)"?\s*;"#).unwrap();
-    let mut versions = Vec::new();
-    let mut builds = Vec::new();
-    for block in settings.captures_iter(content) {
-        let section = block.get(1)?;
-        let position = |pattern: &Regex| {
-            let m = pattern.captures(section.as_str())?.get(1)?;
-            dotted_number(m.as_str())
-                .then_some(section.start() + m.start()..section.start() + m.end())
+// Apple 的 XML plist 含标准 DOCTYPE。只遍历根字典里的键值对，不下钻到扩展配置。
+fn plist_fields(content: &str) -> Option<(&str, Option<&str>)> {
+    let doc = Document::parse_with_options(
+        content,
+        ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let root = doc.root_element();
+    let dict = root.first_element_child()?;
+    if !root.has_tag_name("plist")
+        || !dict.has_tag_name("dict")
+        || dict.next_sibling_element().is_some()
+    {
+        return None;
+    }
+    let (mut version, mut build) = (None, None);
+    let mut children = dict.children().filter(|n| n.is_element());
+    while let Some(key) = children.next() {
+        if !key.has_tag_name("key") {
+            return None;
+        }
+        let value = children.next()?;
+        let slot = match key.text() {
+            Some("CFBundleShortVersionString") if value.has_tag_name("string") => &mut version,
+            Some("CFBundleVersion")
+                if value.has_tag_name("string") || value.has_tag_name("integer") =>
+            {
+                &mut build
+            }
+            _ => continue,
         };
-        if let Some(version) = position(&marketing) {
-            versions.push(version);
-            if let Some(code) = position(&build) {
-                builds.push(BuildNumber::Apple(code));
+        let text = value.first_child()?;
+        if !text.is_text() || text.next_sibling().is_some() {
+            return None;
+        }
+        assign(slot, content.get(text.range())?.trim())?;
+    }
+    Some((version?, build))
+}
+
+// Unity 的 iPhone 只能来自 PlayerSettings.buildNumber，不能跨到同级的其他映射。
+fn unity_fields(content: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let (mut version, mut android, mut apple) = (None, None, None);
+    let mut settings = false;
+    let mut indent = None;
+    let mut in_build = false;
+    let mut build_indent = None;
+    for line in content.lines() {
+        let line = line.split('#').next()?.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let entry = line.trim_start();
+        let level = line.len() - entry.len();
+        if level == 0 {
+            settings = entry == "PlayerSettings:";
+            continue;
+        }
+        if !settings {
+            continue;
+        }
+        let direct = level == *indent.get_or_insert(level);
+        if direct {
+            in_build = entry == "buildNumber:";
+        }
+        let Some((key, raw)) = entry.split_once(':') else {
+            continue;
+        };
+        let value = unquote(raw.trim());
+        match key {
+            "bundleVersion" if direct => assign(&mut version, value)?,
+            "AndroidBundleVersionCode" if direct => assign(&mut android, value)?,
+            _ if in_build && !direct => {
+                if level == *build_indent.get_or_insert(level) && key == "iPhone" {
+                    assign(&mut apple, value)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((version?, android, apple))
+}
+
+// 两种工程文件均使用 C 风格注释。保留字符串为单个词，避免把其中的示例当成设置。
+fn tokens(content: &str) -> Vec<regex::Match<'_>> {
+    let pattern = Regex::new(
+        r#"(?s)/\*.*?\*/|//[^\r\n]*|""".*?"""|'''.*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\w.]+|\S"#,
+    ).unwrap();
+    pattern
+        .find_iter(content)
+        .filter(|m| !m.as_str().starts_with("//") && !m.as_str().starts_with("/*"))
+        .collect()
+}
+
+// Xcode 会为 Debug 和 Release 重复配置版本。只同步版本一致的目标。
+fn xcode_fields(content: &str) -> Option<VersionLocation> {
+    let tokens = tokens(content);
+    let mut location = VersionLocation::default();
+    for (index, head) in tokens.windows(3).enumerate() {
+        if head[0].as_str() != "buildSettings"
+            || head[1].as_str() != "="
+            || head[2].as_str() != "{"
+        {
+            continue;
+        }
+        let rest = &tokens[index + 3..];
+        let end = rest.iter().position(|m| m.as_str() == "}")?;
+        let (mut version, mut code) = (None, None);
+        for line in rest[..end].split(|m| m.as_str() == ";") {
+            if let [key, equals, value] = line
+                && equals.as_str() == "="
+            {
+                let value = unquote(value.as_str());
+                match key.as_str() {
+                    "MARKETING_VERSION" => assign(&mut version, value)?,
+                    "CURRENT_PROJECT_VERSION" => assign(&mut code, value)?,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(version) = version.filter(|s| dotted_number(s)) {
+            if let Some(first) = location.project_version()
+                && version != &content[first]
+            {
+                return None;
+            }
+            location.push(FieldKind::Version, range_of(content, version)?);
+            if let Some(code) = code.filter(|s| dotted_number(s)) {
+                location.push(FieldKind::Apple, range_of(content, code)?);
             }
         }
     }
-    let first = &content[versions.first()?.clone()];
-    if versions.iter().any(|v| &content[v.clone()] != first) {
-        return None;
-    }
-    Some(Fields { versions, builds })
-}
-
-fn capture(content: &str, pattern: &str) -> Option<Range<usize>> {
-    Some(
-        Regex::new(pattern)
-            .unwrap()
-            .captures(content)?
-            .get(1)?
-            .range(),
-    )
+    location.project_version()?;
+    Some(location)
 }
 
 // 只读 defaultConfig 的直接赋值，排除插件版本、注释和渠道覆盖值。
-fn gradle_fields(content: &str) -> Option<(Range<usize>, Option<Range<usize>>)> {
-    let token =
-        Regex::new(r#"(?s)/\*.*?\*/|//[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|\S"#)
-            .unwrap();
-    let tokens: Vec<_> = token
-        .find_iter(content)
-        .filter(|m| !m.as_str().starts_with("//") && !m.as_str().starts_with("/*"))
-        .collect();
+fn gradle_fields(content: &str) -> Option<(&str, Option<&str>)> {
+    let tokens = tokens(content);
     let mut depth = 0usize;
     let mut config_depth = None;
+    let mut found = false;
     let (mut name, mut code) = (None, None);
     for (index, field) in tokens.iter().enumerate() {
         match field.as_str() {
             "{" => {
                 depth += 1;
                 if index > 0 && tokens[index - 1].as_str() == "defaultConfig" {
+                    if found {
+                        return None;
+                    }
+                    found = true;
                     config_depth = Some(depth);
                 }
             }
-            "}" if config_depth == Some(depth) => break,
-            "}" => depth = depth.checked_sub(1)?,
+            "}" => {
+                if config_depth == Some(depth) {
+                    config_depth = None;
+                }
+                depth = depth.checked_sub(1)?;
+            }
             "versionName" | "versionCode" if config_depth == Some(depth) => {
+                let prev = tokens[index - 1];
+                if !matches!(prev.as_str(), "{" | ";" | "}")
+                    && !content[prev.end()..field.start()].contains('\n')
+                {
+                    continue;
+                }
+                let slot = if field.as_str() == "versionCode" {
+                    &mut code
+                } else {
+                    &mut name
+                };
                 let mut rest = &tokens[index + 1..];
                 if rest.first()?.as_str() == "=" {
                     rest = &rest[1..];
                 }
                 let value = rest.first()?;
-                if let Some(next) = rest.get(1)
-                    && !matches!(next.as_str(), ";" | "}")
-                    && !content[value.end()..next.start()].contains('\n')
+                let next = rest.get(1)?;
+                if !matches!(next.as_str(), ";" | "}")
+                    && (!content[value.end()..next.start()].contains('\n')
+                        || matches!(next.as_str(), "+" | "-" | "*" | "/" | "."))
                 {
-                    continue;
-                }
-                if field.as_str() == "versionCode" {
-                    code = Some(value.range());
+                    // 动态赋值也占用这个键，避免随后误用同名常量。
+                    assign(slot, "")?;
+                } else if field.as_str() == "versionCode" {
+                    assign(slot, value.as_str())?;
                 } else if value.len() >= 2 && value.as_str().starts_with(['"', '\'']) {
-                    name = Some(value.start() + 1..value.end() - 1);
+                    assign(slot, unquote(value.as_str()))?;
+                } else {
+                    return None;
                 }
             }
             _ => {}
         }
+    }
+    if depth != 0 {
+        return None;
     }
     Some((name?, code))
 }
@@ -362,30 +401,12 @@ impl FileEditor for GameEditor {
         true
     }
 
-    fn find_version(&self, content: &str) -> Option<VersionPosition> {
-        let fields = self.fields(content)?;
-        let range = fields.versions.first()?;
-        Some(VersionPosition {
-            start: range.start,
-            end: range.end,
-        })
+    fn locate(&self, content: &str) -> Result<VersionLocation> {
+        self.fields(content)
+            .ok_or_else(|| EditorError::VersionNotFound(self.name().into()))
     }
 
-    fn edit(
-        &self,
-        content: &str,
-        _location: &VersionLocation,
-        new_version: &str,
-    ) -> Result<String> {
-        let fields = self
-            .fields(content)
-            .ok_or_else(|| EditorError::VersionNotFound(self.name().into()))?;
-        let version = match self {
-            Self::Plist | Self::Xcode | Self::Unity => numeric_version(new_version),
-            _ => new_version,
-        };
-        semver::Version::parse(version)
-            .map_err(|e| EditorError::VersionFormatError(e.to_string()))?;
-        edit_release_fields(content, &fields.versions, version, fields.builds)
+    fn numeric_only(&self) -> bool {
+        matches!(self, Self::Plist | Self::Xcode | Self::Unity)
     }
 }

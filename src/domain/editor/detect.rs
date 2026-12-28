@@ -7,7 +7,6 @@ use crate::error::Result;
 use crate::model::operation::ShellOperation;
 use crate::model::plan::{AddOperation, DisplayMessage};
 use crate::utils;
-use regex::Regex;
 use std::path::{Path, PathBuf};
 
 /// 从同一个项目根目录解析命令行、.pma.json 和自动发现的路径。
@@ -294,15 +293,19 @@ pub fn compute_edited_content(
     config_file: &str,
 ) -> Result<(String, String)> {
     // tag 可能带 v 前缀，配置文件里的版本号不带
-    let version = tag.trim_start_matches('v');
+    let version = tag.strip_prefix('v').unwrap_or(tag);
     let content = std::fs::read_to_string(config_file).map_err(|e| ReleaseError::ReadFile {
         path: config_file.to_string(),
         source: e,
     })?;
 
-    let location = editor.parse(&content)?;
-    let edited = editor.edit(&content, &location, version)?;
-    editor.validate(&content, &edited)?;
+    let edited =
+        editor
+            .edit(&content, version)
+            .map_err(|source| super::EditorError::ConfigFile {
+                path: config_file.to_owned(),
+                source: Box::new(source),
+            })?;
 
     Ok((content, edited))
 }
@@ -314,15 +317,13 @@ pub fn read_file_version(editor: &dyn FileEditor, config_file: &str) -> Result<S
         source: e,
     })?;
     let location = editor.parse(&content)?;
-    let pos =
-        location
-            .project_version
-            .as_ref()
-            .ok_or_else(|| ReleaseError::VersionFieldNotFound {
-                path: config_file.to_string(),
-            })?;
-    let version_str = &content[pos.start..pos.end];
-    Ok(version_str.to_string())
+    let version = location
+        .project_version()
+        .and_then(|pos| content.get(pos))
+        .ok_or_else(|| ReleaseError::VersionFieldNotFound {
+            path: config_file.to_string(),
+        })?;
+    Ok(version.to_owned())
 }
 
 /// 没有标签时优先采用项目版本，避免旧平台模板里的 1.0 盖过 CMake 的 0.x.y。
@@ -359,24 +360,18 @@ pub fn read_cargo_package_name(cargo_toml_path: &str) -> Result<String> {
             path: cargo_toml_path.to_string(),
             source: e,
         })?;
-    let re = Regex::new(r#"name\s*=\s*"([^"]*)""#)?;
-    // 逐行跟踪当前是否仍在 [package] 段内：遇到下一个 [section] 就退出，
-    // 否则会取到 [dependencies] 等段里的 name
-    let mut in_package = false;
-    for line in content.lines() {
-        if line.trim() == "[package]" {
-            in_package = true;
-        } else if line.starts_with('[') {
-            in_package = false;
-        }
-        if in_package && let Some(caps) = re.captures(line) {
-            return Ok(caps[1].to_string());
-        }
-    }
-    Err(ReleaseError::PackageNameNotFound {
-        path: cargo_toml_path.to_string(),
-    }
-    .into())
+    let doc = toml_edit::ImDocument::parse(&content)
+        .map_err(|e| super::EditorError::ParseError(format!("{cargo_toml_path}: {e}")))?;
+    doc.get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|name| name.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ReleaseError::PackageNameNotFound {
+                path: cargo_toml_path.to_owned(),
+            }
+            .into()
+        })
 }
 
 fn parent_dir(path: &Path) -> &Path {

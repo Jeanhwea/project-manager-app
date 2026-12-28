@@ -1,18 +1,10 @@
-//! pom.xml 编辑器。
-//! 版本号定位策略：匹配第一个 `<version>...</version>` 标签对，
-//! 单模块 pom 中它就是项目版本；多模块或带 <parent> 的 pom 需人工确认。
+//! Maven 仅改写 project 直接声明的版本，排除 parent、依赖和插件。
 
-use super::{EditorError, FileEditor, Result, VersionPosition, extract_version_position};
+use super::{EditorError, FileEditor, Result, VersionLocation};
+use roxmltree::Document;
 
 /// 处理 pom.xml 的 <version> 标签。
 pub struct PomXmlEditor;
-
-impl PomXmlEditor {
-    fn find_version_position(content: &str) -> Option<VersionPosition> {
-        let pattern = regex::Regex::new(r#"<version>([^<]+)</version>"#).ok()?;
-        extract_version_position(content, &pattern)
-    }
-}
 
 impl FileEditor for PomXmlEditor {
     fn name(&self) -> &str {
@@ -23,17 +15,26 @@ impl FileEditor for PomXmlEditor {
         &["pom.xml"]
     }
 
-    fn find_version(&self, content: &str) -> Option<VersionPosition> {
-        Self::find_version_position(content)
-    }
-
-    fn validate(&self, _original: &str, edited: &str) -> Result<()> {
-        if !edited.contains("<version>") || !edited.contains("</version>") {
-            return Err(EditorError::FormatPreservationError(
-                "pom.xml format validation failed".to_string(),
-            ));
+    fn locate(&self, content: &str) -> Result<VersionLocation> {
+        let doc = Document::parse(content)
+            .map_err(|e| EditorError::ParseError(format!("pom.xml: {e}")))?;
+        let root = doc.root_element();
+        let mut versions = root.children().filter(|node| {
+            node.has_tag_name("version")
+                && node.tag_name().namespace() == root.tag_name().namespace()
+        });
+        if root.has_tag_name("project")
+            && let Some(node) = versions.next()
+            && versions.next().is_none()
+            && let Some(text) = node.first_child()
+            && text.is_text()
+            && text.next_sibling().is_none()
+            && let Some(raw) = content.get(text.range())
+        {
+            return VersionLocation::literal(content, raw.trim(), self.name());
         }
-
-        Ok(())
+        Err(EditorError::VersionNotFound(
+            "pom.xml 需要唯一的 project/version 文本".into(),
+        ))
     }
 }
