@@ -5,6 +5,7 @@ use super::app_json::AppJsonEditor;
 use super::cargo_toml::CargoTomlEditor;
 use super::cmake::CMakeListsEditor;
 use super::file_editor::FileEditor;
+use super::game::GameEditor;
 use super::homebrew::HomebrewFormulaEditor;
 use super::package_json::PackageJsonEditor;
 use super::pom_xml::PomXmlEditor;
@@ -43,6 +44,13 @@ impl EditorRegistry {
             .register(PackageJsonEditor)
             .register(VersionTextEditor)
             .register(CMakeListsEditor)
+            .register(GameEditor::Gradle)
+            .register(GameEditor::AndroidProperties)
+            .register(GameEditor::AndroidManifest)
+            .register(GameEditor::Plist)
+            .register(GameEditor::Xcode)
+            .register(GameEditor::Unity)
+            .register(GameEditor::Godot)
             .register(HomebrewFormulaEditor)
             .register(PomXmlEditor)
             .register(PythonVersionEditor)

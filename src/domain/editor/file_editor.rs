@@ -20,6 +20,11 @@ pub trait FileEditor: Send + Sync {
         self.file_patterns().to_vec()
     }
 
+    /// 平台配置可能引用项目版本。只有写明版本号时才自动纳入，并优先用项目版本作为发布基准。
+    fn is_platform_config(&self) -> bool {
+        false
+    }
+
     fn matches_file(&self, path: &Path) -> bool {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         self.file_patterns().iter().any(|pattern| {

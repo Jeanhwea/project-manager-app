@@ -10,52 +10,68 @@ use crate::utils;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 
-/// 明确指定文件时只保留能被某个编辑器识别的；未指定则改为自动探测。
-pub fn resolve_config_files(registry: &EditorRegistry, files: &[String]) -> Result<Vec<String>> {
-    if files.is_empty() {
-        return detect_config_files(registry);
-    }
-
-    files
-        .iter()
-        .filter(|f| registry.detect_editor(Path::new(f)).is_some())
-        .cloned()
-        .map(Ok)
-        .collect()
-}
-
-/// 按注册表给出的候选路径探测仓库中真实存在的配置文件，一个都找不到时报错。
-pub fn detect_config_files(registry: &EditorRegistry) -> Result<Vec<String>> {
-    let mut result = Vec::new();
-
-    for candidate in registry.candidate_files() {
-        if candidate.contains("{}") {
-            for path in expand_glob_pattern(candidate) {
-                if Path::new(&path).exists() && registry.detect_editor(Path::new(&path)).is_some()
-                {
-                    result.push(path);
-                }
-            }
-        } else if Path::new(candidate).exists()
-            && registry.detect_editor(Path::new(candidate)).is_some()
-        {
-            result.push(candidate.to_string());
+/// 从同一个项目根目录解析命令行、.pma.json 和自动发现的路径。
+pub fn resolve_config_files(
+    registry: &EditorRegistry,
+    root: &Path,
+    files: &[String],
+) -> Result<Vec<String>> {
+    let detected;
+    let files = if files.is_empty() {
+        detected = detect_config_files(registry, root)?;
+        &detected
+    } else {
+        files
+    };
+    let mut paths = Vec::new();
+    for file in files {
+        let path = root.join(file);
+        if registry.detect_editor(&path).is_none() {
+            return Err(ReleaseError::UnknownFileType { path: file.clone() }.into());
+        }
+        let path = path.to_string_lossy().replace('\\', "/");
+        if !paths.contains(&path) {
+            paths.push(path);
         }
     }
+    Ok(paths)
+}
 
-    if result.is_empty() {
-        return Err(ReleaseError::NoConfigFiles.into());
+/// 返回相对项目根目录的版本源文件，供自动发布及生成 .pma.json 共用。
+pub fn detect_config_files(registry: &EditorRegistry, root: &Path) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    for candidate in registry.candidate_files() {
+        for relative in expand_glob_pattern(root, candidate) {
+            let path = root.join(&relative);
+            if !path.is_file() {
+                continue;
+            }
+            let Some(editor) = registry.detect_editor(&path) else {
+                continue;
+            };
+            // Gradle、plist 或原生工程可能只引用其他文件生成的值，不能把引用替换成常量。
+            if editor.is_platform_config() || relative == "CMakeLists.txt" {
+                let content =
+                    std::fs::read_to_string(&path).map_err(|source| ReleaseError::ReadFile {
+                        path: relative.clone(),
+                        source,
+                    })?;
+                if editor.find_version(&content).is_none() {
+                    continue;
+                }
+            }
+            result.push(relative);
+        }
     }
-
     Ok(result)
 }
 
 /// 把形如 `{}/package.json` 的候选模板展开成目录中各子目录下的实际路径。
-pub fn expand_glob_pattern(pattern: &str) -> Vec<String> {
+fn expand_glob_pattern(root: &Path, pattern: &str) -> Vec<String> {
     let mut results = Vec::new();
     let (prefix, suffix) = match pattern.split_once("{}") {
         Some(pair) => pair,
-        None => return results,
+        None => return vec![pattern.to_string()],
     };
 
     // 模板以 {} 开头时扫当前目录，否则扫前缀指定的目录
@@ -65,7 +81,7 @@ pub fn expand_glob_pattern(pattern: &str) -> Vec<String> {
         prefix.trim_end_matches('/').to_string()
     };
 
-    let entries = match std::fs::read_dir(&scan_dir) {
+    let entries = match std::fs::read_dir(root.join(scan_dir)) {
         Ok(e) => e,
         Err(_) => return results,
     };
@@ -81,6 +97,7 @@ pub fn expand_glob_pattern(pattern: &str) -> Vec<String> {
         }
     }
 
+    results.sort();
     results
 }
 
@@ -308,25 +325,31 @@ pub fn read_file_version(editor: &dyn FileEditor, config_file: &str) -> Result<S
     Ok(version_str.to_string())
 }
 
-/// 在多个配置文件中取最大的版本号，作为没有 tag 可参照时的兜底基准。
+/// 没有标签时优先采用项目版本，避免旧平台模板里的 1.0 盖过 CMake 的 0.x.y。
 pub fn extract_fallback_version(
     registry: &EditorRegistry,
     config_files: &[String],
 ) -> Option<String> {
     use super::Version;
 
-    let mut best: Option<Version> = None;
+    let mut best: Option<(bool, Version)> = None;
     for file_path in config_files {
-        // 注意：任何一个文件匹配不到编辑器都会让整个函数返回 None，而不是跳过该文件
         let editor = registry.detect_editor(Path::new(file_path))?;
-        if let Ok(ver_str) = read_file_version(editor, file_path)
-            && let Ok(ver) = Version::parse(&ver_str)
-            && best.as_ref().is_none_or(|b| ver > *b)
-        {
-            best = Some(ver);
+        let Ok(mut value) = read_file_version(editor, file_path) else {
+            continue;
+        };
+        if editor.is_platform_config() {
+            match value.matches('.').count() {
+                0 => value.push_str(".0.0"),
+                1 => value.push_str(".0"),
+                _ => {}
+            }
+        }
+        if let Ok(version) = Version::parse(&value) {
+            best = best.max(Some((!editor.is_platform_config(), version)));
         }
     }
-    best.map(|v| v.to_string())
+    best.map(|(_, v)| v.to_string())
 }
 
 /// 从 Cargo.toml 的 [package] 段读取包名，供 cargo update --package 使用。
@@ -379,15 +402,10 @@ mod tests {
         std::fs::create_dir(&dir1).unwrap();
         std::fs::create_dir(&dir2).unwrap();
 
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(temp_dir.path()).unwrap();
-
-        let expanded = expand_glob_pattern("{}/package.json");
+        let expanded = expand_glob_pattern(temp_dir.path(), "{}/package.json");
 
         assert!(expanded.contains(&"dir1/package.json".to_string()));
         assert!(expanded.contains(&"dir2/package.json".to_string()));
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     #[test]

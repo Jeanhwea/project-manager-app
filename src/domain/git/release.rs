@@ -18,9 +18,6 @@ pub enum ReleaseError {
     #[error("当前 HEAD 已被标记为 {tag}")]
     HeadAlreadyTagged { tag: String },
 
-    #[error("未检测到可编辑的配置文件")]
-    NoConfigFiles,
-
     #[error("无法识别文件类型: {path}")]
     UnknownFileType { path: String },
 

@@ -8,6 +8,7 @@ mod cmake;
 mod detect;
 mod error;
 mod file_editor;
+mod game;
 mod homebrew;
 mod package_json;
 mod pom_xml;
