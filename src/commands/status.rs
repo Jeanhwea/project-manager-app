@@ -11,6 +11,9 @@ use std::path::Path;
 
 /// `pma status` 的命令行参数
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma status .              # 在仓库的子目录中也能查看该仓库
+  pma status -m 2 ./repos   # 在非仓库目录下查看直属子目录中的仓库")]
 pub struct StatusArgs {
     #[command(flatten)]
     pub repo_path: RepoPathArgs,

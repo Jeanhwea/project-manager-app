@@ -5,9 +5,12 @@
 mod app_json;
 mod cargo_toml;
 mod cmake;
+#[cfg(test)]
+mod compliance;
 mod detect;
 mod error;
 mod file_editor;
+mod game;
 mod homebrew;
 mod package_json;
 mod pom_xml;
@@ -28,10 +31,8 @@ pub use detect::{
 pub use error::{EditorError, Result};
 /// FileEditor trait 与写文件的辅助函数。
 pub use file_editor::{FileEditor, write_with_backup};
-/// 版本号位置描述与按位置替换的工具函数。
-pub use position::{
-    VersionLocation, VersionPosition, extract_version_position, replace_at_position,
-};
+/// 项目版本与构建号在原文中的位置。
+pub use position::VersionLocation;
 /// 按文件名把路径分发到具体编辑器的注册表。
 pub use registry::EditorRegistry;
 /// 版本号解析与递增。
@@ -64,10 +65,9 @@ serde = "1.0""#;
         let editor = CargoTomlEditor;
         let location = editor.parse(content).unwrap();
 
-        assert!(location.project_version.is_some());
-        assert!(!location.is_workspace_root);
+        assert!(location.project_version().is_some());
 
-        let edited = editor.edit(content, &location, "2.0.0").unwrap();
+        let edited = editor.edit(content, "2.0.0").unwrap();
         assert!(edited.contains("version = \"2.0.0\""));
         assert!(!edited.contains("version = \"1.2.3\""));
         assert!(edited.contains("name = \"test\""));
@@ -91,10 +91,9 @@ serde = "1"
         let editor = CargoTomlEditor;
         let location = editor.parse(content).unwrap();
 
-        assert!(location.project_version.is_some());
-        assert!(!location.is_workspace_root);
+        assert!(location.project_version().is_some());
 
-        let edited = editor.edit(content, &location, "0.2.0").unwrap();
+        let edited = editor.edit(content, "0.2.0").unwrap();
         assert!(edited.contains("version = \"0.2.0\""));
         assert!(!edited.contains("version = \"0.1.5\""));
     }
@@ -109,8 +108,7 @@ members = ["crates/foo"]
         let editor = CargoTomlEditor;
         let location = editor.parse(content).unwrap();
 
-        assert!(location.is_workspace_root);
-        assert!(location.project_version.is_none());
+        assert!(location.project_version().is_none());
     }
 
     #[test]
@@ -126,9 +124,9 @@ members = ["crates/foo"]
         let editor = PackageJsonEditor;
         let location = editor.parse(content).unwrap();
 
-        assert!(location.project_version.is_some());
+        assert!(location.project_version().is_some());
 
-        let edited = editor.edit(content, &location, "2.0.0").unwrap();
+        let edited = editor.edit(content, "2.0.0").unwrap();
         assert!(edited.contains("\"version\": \"2.0.0\""));
         assert!(!edited.contains("\"version\": \"1.2.3\""));
         assert!(edited.contains("\"name\": \"test\""));
@@ -148,8 +146,7 @@ members = ["crates/foo"]
 }"#;
 
         let editor = PackageJsonEditor;
-        let location = editor.parse(content).unwrap();
-        let edited = editor.edit(content, &location, "2.0.0").unwrap();
+        let edited = editor.edit(content, "2.0.0").unwrap();
 
         let name_pos = edited.find("\"name\"").unwrap();
         let private_pos = edited.find("\"private\"").unwrap();

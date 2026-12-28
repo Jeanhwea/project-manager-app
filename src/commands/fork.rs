@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 
 /// `pma fork` 的命令行参数
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma fork ./template ./my-app --dry-run    # 预览复制和首次提交")]
 pub struct ForkArgs {
-    #[arg(help = "Source path")]
+    #[arg(help = "本地模板目录")]
     pub source: String,
-    #[arg(help = "Target path")]
+    #[arg(help = "待创建的项目目录，放在模板目录之外")]
     pub target: String,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be changed without making any modifications"
+        help = "预览操作，跳过复制和 Git 初始化"
     )]
     pub dry_run: bool,
 }

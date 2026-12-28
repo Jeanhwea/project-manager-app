@@ -27,10 +27,10 @@ pub struct RepoPathArgs {
         long,
         short,
         default_value = "3",
-        help = "Maximum depth to search for repositories"
+        help = "搜索层数，起始目录算第 1 层，遇到仓库就停止下探"
     )]
     pub max_depth: usize,
-    #[arg(default_value = ".", help = "Path to search for repositories")]
+    #[arg(default_value = ".", help = "仓库或父目录，. 会先向上查找仓库根目录")]
     pub path: String,
 }
 

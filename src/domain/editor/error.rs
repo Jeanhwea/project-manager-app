@@ -3,6 +3,14 @@
 #[derive(Debug, thiserror::Error)]
 /// 配置文件解析、版本号定位、改写或落盘过程中可能出现的错误。
 pub enum EditorError {
+    /// 发布多个配置文件时保留出错的完整路径。
+    #[error("无法更新版本文件 {path}")]
+    ConfigFile {
+        path: String,
+        #[source]
+        source: Box<EditorError>,
+    },
+
     /// 配置文件本身无法被对应格式的解析器解析。
     #[error("Parse error: {0}")]
     ParseError(String),

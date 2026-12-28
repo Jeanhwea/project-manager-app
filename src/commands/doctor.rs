@@ -13,6 +13,9 @@ use std::path::Path;
 
 /// `pma doctor` 的命令行参数
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma doctor --fix --dry-run .    # 预览修复计划，检查时可能访问远端
+  pma doctor --fix .              # 执行修复，可能重命名远端、调整跟踪关系或运行 git gc")]
 pub struct DoctorArgs {
     #[command(flatten)]
     pub repo_path: RepoPathArgs,
@@ -20,13 +23,13 @@ pub struct DoctorArgs {
         long,
         short,
         default_value = "false",
-        help = "Automatically fix detected issues"
+        help = "修复检测到的问题，默认仅检查"
     )]
     pub fix: bool,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be fixed"
+        help = "与 --fix 一起使用，预览修复操作"
     )]
     pub dry_run: bool,
 }

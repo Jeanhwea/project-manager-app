@@ -18,9 +18,6 @@ pub enum ReleaseError {
     #[error("当前 HEAD 已被标记为 {tag}")]
     HeadAlreadyTagged { tag: String },
 
-    #[error("未检测到可编辑的配置文件")]
-    NoConfigFiles,
-
     #[error("无法识别文件类型: {path}")]
     UnknownFileType { path: String },
 
@@ -77,10 +74,14 @@ pub fn validate_git_state(
     let runner = GitCommandRunner::new();
     // describe 给的是提交图上最近的 tag，max_tag 给的是版本号最大的 tag，
     // 二者未必一致（例如在 release 分支上给旧版本打补丁），取语义版本更大的那个
+    // 让 Git 去掉提交距离和哈希，保留 v1.2.3-rc.1 等标签自身的连字符。
     let describe_tag = runner
-        .run_local(&["describe", "--tags", "--match", "v*"], Some(repo_path))
+        .run_local(
+            &["describe", "--tags", "--abbrev=0", "--match", "v*"],
+            Some(repo_path),
+        )
         .ok()
-        .and_then(|o| o.split('-').next().map(|s| s.to_string()));
+        .filter(|tag| Version::from_tag(tag).is_some());
     let max_tag = find_max_semver_tag(&runner, repo_path);
 
     let previous_tag = match (&describe_tag, &max_tag) {
@@ -119,21 +120,25 @@ pub fn validate_git_state(
     };
 
     if let Some(ref tag) = previous_tag {
-        let rev_current_tag = runner.run_local(&["rev-parse", tag], Some(repo_path))?;
-        let rev_head = runner.run_local(&["rev-parse", "HEAD"], Some(repo_path))?;
-        // HEAD 已经落在这个 tag 上说明没有新提交，重复打 tag 会被 git 拒绝
-        if rev_current_tag.trim() == rev_head.trim() {
+        // 由 Git 判断标签指向的提交，同时兼容轻量标签和附注标签。
+        let matching = runner.run_local(
+            &["tag", "--points-at", "HEAD", "--list", tag],
+            Some(repo_path),
+        )?;
+        if !matching.is_empty() {
             return Err(ReleaseError::HeadAlreadyTagged { tag: tag.clone() }.into());
         }
     }
 
     // 基准 tag 可能带 prerelease 后缀（如 v1.2.3-beta），这里只取三段主版本号
     let version = Version::from_tag(&current_tag).unwrap_or_default();
-    let new_version = version.bump(bump_type);
+    let new_version = version.bump(bump_type)?;
     let mut new_tag = new_version.to_tag();
 
     if let Some(pre) = pre_release {
         new_tag = format!("{}-{}", new_tag, pre);
+        // 首次发布可能直接创建 version.txt，没有现有文件可交给编辑器复核。
+        semver::Version::parse(&new_tag[1..])?;
     }
 
     let commit_message = match message {

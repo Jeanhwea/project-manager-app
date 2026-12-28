@@ -1,18 +1,36 @@
-//! Python 版本文件编辑器（__init__.py / version.py / __version__.py）。
-//! 版本号定位策略：匹配 `__version__ = "..."` 赋值语句，取第一次出现的位置。
+//! Python 模块中的静态 __version__ 赋值。
 
-use super::{EditorError, FileEditor, Result, VersionPosition, extract_version_position};
+use super::{EditorError, FileEditor, Result, VersionLocation};
+use regex::Regex;
+
+/// 脚本仅接受一处完整的字符串字面量，保留引号和行尾注释。
+pub(super) fn script_version(
+    content: &str,
+    pattern: &str,
+    name: &str,
+    indent: usize,
+) -> Result<VersionLocation> {
+    let pattern = Regex::new(pattern).unwrap();
+    let mut matches = pattern
+        .captures_iter(content)
+        .filter(|caps| {
+            let line = caps.get(0).unwrap().as_str();
+            line.len() - line.trim_start().len() == indent
+        })
+        .filter_map(|caps| caps.get(1));
+    if let Some(literal) = matches.next()
+        && matches.next().is_none()
+    {
+        let value = &literal.as_str()[1..literal.len() - 1];
+        return VersionLocation::literal(content, value, name);
+    }
+    Err(EditorError::VersionNotFound(format!(
+        "{name} 需要唯一的静态版本号"
+    )))
+}
 
 /// 处理 Python 源码里的 __version__ 赋值。
 pub struct PythonVersionEditor;
-
-impl PythonVersionEditor {
-    fn find_version_position(content: &str) -> Option<VersionPosition> {
-        // 单双引号都要覆盖：两种写法在 Python 项目里都很常见
-        let pattern = regex::Regex::new(r#"__version__\s*=\s*["']([^"']+)["']"#).ok()?;
-        extract_version_position(content, &pattern)
-    }
-}
 
 impl FileEditor for PythonVersionEditor {
     fn name(&self) -> &str {
@@ -33,17 +51,13 @@ impl FileEditor for PythonVersionEditor {
         ]
     }
 
-    fn find_version(&self, content: &str) -> Option<VersionPosition> {
-        Self::find_version_position(content)
-    }
-
-    fn validate(&self, _original: &str, edited: &str) -> Result<()> {
-        if edited.contains("__version__ = \"\"") {
-            return Err(EditorError::FormatPreservationError(
-                "Python version field is empty".to_string(),
-            ));
-        }
-
-        Ok(())
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
+        // 跳过多行文档字符串中的赋值示例。
+        script_version(
+            content,
+            r#"(?ms)""".*?"""|'''.*?'''|^__version__[ \t]*=[ \t]*("[^"\r\n]+"|'[^'\r\n]+')[ \t]*(?:#[^\r\n]*)?\r?$"#,
+            self.name(),
+            0,
+        )
     }
 }

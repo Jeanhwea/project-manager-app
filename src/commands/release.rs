@@ -20,55 +20,67 @@ use crate::model::operation::EditOperation;
 use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase, Step};
 use crate::model::project_config::ProjectConfig;
 use crate::utils::output;
-use crate::utils::path::canonicalize_path;
 use std::path::Path;
 use std::path::PathBuf;
 
 /// `pma release` 的参数集合
 #[derive(Debug, clap::Args)]
+#[command(after_help = "发布预览（在 master 分支的仓库根目录执行）
+  pma release --init --dry-run               # 查看自动发现的文件清单
+  pma release patch --dry-run                # 预览游戏版本和各平台构建号
+  pma release patch Cargo.toml --dry-run     # 补丁版本，如 1.2.3 → 1.2.4
+  pma release minor package.json --dry-run   # 次版本，如 1.2.3 → 1.3.0
+
+自动识别 Cocos、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
+构建号随版本递增，变量和模板由原构建系统处理。")]
 pub struct ReleaseArgs {
     #[arg(
         value_enum,
         default_value = "patch",
-        help = "Bump type: major, minor, patch"
+        help = "递增主版本（major）、次版本（minor）或补丁版本（patch）"
     )]
     pub bump_type: BumpType,
     /// 优先级：命令行 > `.pma.json` 的 files 字段 > 按编辑器候选路径自动探测
-    #[arg(help = "Files to update version (auto-detect if not specified)")]
+    #[arg(help = "待更新的版本文件，省略时先读取 .pma.json 的 files，再尝试自动探测")]
     pub files: Vec<String>,
     /// true 表示留在当前目录；默认会切到 git 根目录再定位版本文件
     #[arg(
         long,
         short = 'n',
         default_value = "false",
-        help = "Stay in current directory"
+        help = "使用当前目录作为项目根目录"
     )]
     pub no_root: bool,
     #[arg(
         long,
         short,
         default_value = "false",
-        help = "Force release even if not on master"
+        help = "允许在 master 以外的分支发布"
     )]
     pub force: bool,
-    #[arg(long, default_value = "false", help = "Skip pushing tags and branches")]
+    #[arg(long, default_value = "false", help = "仅在本地提交和打标签，跳过推送")]
     pub skip_push: bool,
-    #[arg(long, default_value = "false", help = "Dry run")]
+    #[arg(
+        long,
+        default_value = "false",
+        help = "仅预览版本差异、Git 操作或 --init 文件清单"
+    )]
     pub dry_run: bool,
-    #[arg(long, short = 'm', help = "Custom commit message")]
+    #[arg(long, short = 'm', help = "追加到版本号之后的提交说明")]
     pub message: Option<String>,
-    #[arg(long, help = "Pre-release suffix (e.g. \"alpha\" -> v1.0.0-alpha)")]
+    #[arg(long, help = "预发布后缀，如 alpha 对应 v1.0.0-alpha")]
     pub pre_release: Option<String>,
     #[arg(
         long,
         default_value = "false",
-        help = "Initialize .pma.json with auto-detected files and exit"
+        help = "将自动探测的文件列表写入新建的 .pma.json 后退出"
     )]
     pub init: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct ReleaseContext {
+    work_dir: PathBuf,
     git_ctx: GitContext,
     /// 基准版本、目标版本、提交信息等发布前置计算结果
     state: ReleaseGitState,
@@ -97,18 +109,9 @@ impl Command for ReleaseArgs {
             self.files.clone()
         };
 
-        let resolved_files = resolve_file_paths(&cli_files, &work_dir);
-
         let git_ctx = collect_context(&work_dir)?;
         let registry = EditorRegistry::default_with_editors();
-        let config_files = match resolve_config_files(&registry, &resolved_files) {
-            Ok(files) => files,
-            Err(AppError::Release(ReleaseError::NoConfigFiles)) if resolved_files.is_empty() => {
-                vec![init_version_file(&work_dir)?]
-            }
-            Err(e) => return Err(e),
-        };
-
+        let config_files = resolve_config_files(&registry, &work_dir, &cli_files)?;
         let fallback_version = extract_fallback_version(&registry, &config_files);
 
         let state = validate_git_state(
@@ -122,6 +125,7 @@ impl Command for ReleaseArgs {
         )?;
 
         Ok(ReleaseContext {
+            work_dir,
             git_ctx,
             state,
             config_files,
@@ -130,13 +134,7 @@ impl Command for ReleaseArgs {
     }
 
     fn plan(&self, ctx: &ReleaseContext) -> Result<ExecutionPlan> {
-        let plan = build_execution_plan(
-            self,
-            &ctx.config_files,
-            &ctx.state,
-            &ctx.git_ctx,
-            &ctx.registry,
-        )?;
+        let plan = build_execution_plan(self, ctx)?;
         Ok(plan.with_dry_run(self.dry_run))
     }
 
@@ -162,7 +160,7 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
 
     let target = project_config::config_path(&work_dir);
     // 已存在时不覆盖：里面可能是用户手工挑选/调整过的 files 列表
-    if target.exists() {
+    if target.exists() && !args.dry_run {
         return Err(AppError::AlreadyExists {
             resource: "项目配置".into(),
             name: target.display().to_string(),
@@ -170,10 +168,12 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
     }
 
     let registry = EditorRegistry::default_with_editors();
-    // 自动探测走的是相对候选路径，因此结果取决于当前目录（通常就是仓库根）
-    let detected = detect_config_files(&registry).unwrap_or_default();
-
+    let detected = detect_config_files(&registry, &work_dir)?;
     let content = ProjectConfig::render(&detected);
+    if args.dry_run {
+        output::message(&content);
+        return Ok(());
+    }
     std::fs::write(&target, content)?;
 
     output::item("已创建", &target.display().to_string());
@@ -187,53 +187,11 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
     Ok(())
 }
 
-fn init_version_file(work_dir: &Path) -> Result<String> {
-    // 项目里一个版本文件都没有时兜底建一个；返回路径后它会作为唯一的 config_file，
-    // 其内容 0.0.0 同时充当本次发布的基准版本，于是首次发布得到 v0.0.1
-    let target = work_dir.join("version.txt");
-    std::fs::write(&target, "0.0.0\n")?;
-    let path_str = canonicalize_path(&target)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| target.to_string_lossy().replace('\\', "/"));
-    output::warning("未检测到版本文件，已初始化 version.txt");
-    output::item("已创建", &path_str);
-    Ok(path_str)
-}
-
-fn resolve_file_paths(files: &[String], base_dir: &Path) -> Vec<String> {
-    // 统一成正斜杠再往后传：下游按文件名后缀选编辑器，Windows 的反斜杠会让判断失效
-    files
-        .iter()
-        .map(|f| {
-            let path = Path::new(f);
-            if path.is_absolute() {
-                f.clone().replace('\\', "/")
-            } else if path.starts_with(".") || f.contains('/') || f.contains('\\') {
-                // 带路径的相对路径按 base_dir（仓库根）解析
-                canonicalize_path(base_dir.join(f))
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| f.clone().replace('\\', "/"))
-            } else {
-                // 裸文件名不走 base_dir：自动探测给出的候选本来就是相对当前目录的
-                canonicalize_path(f)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| f.clone().replace('\\', "/"))
-            }
-        })
-        .collect()
-}
-
-fn build_execution_plan(
-    args: &ReleaseArgs,
-    config_files: &[String],
-    state: &ReleaseGitState,
-    ctx: &GitContext,
-    registry: &EditorRegistry,
-) -> Result<ExecutionPlan> {
+fn build_execution_plan(args: &ReleaseArgs, ctx: &ReleaseContext) -> Result<ExecutionPlan> {
     let mut plan = ExecutionPlan::new();
-    add_release_metadata(&mut plan, args, state);
+    add_release_metadata(&mut plan, args, &ctx.state);
 
-    let edit_phase = build_edit_phase(config_files, state, registry)?;
+    let edit_phase = build_edit_phase(ctx)?;
     // 有没有文件真的被改写决定要不要 commit：Phase 里只剩说明消息说明版本号已是目标值
     let has_changes = edit_phase
         .steps()
@@ -244,7 +202,7 @@ fn build_execution_plan(
         plan.add_phase(edit_phase);
     }
 
-    let git_phase = build_git_phase(args, state, ctx, has_changes);
+    let git_phase = build_git_phase(args, &ctx.state, &ctx.git_ctx, has_changes);
     if !git_phase.is_empty() {
         plan.add_phase(git_phase);
     }
@@ -275,14 +233,29 @@ fn add_release_metadata(plan: &mut ExecutionPlan, args: &ReleaseArgs, state: &Re
     }
 }
 
-fn build_edit_phase(
-    config_files: &[String],
-    state: &ReleaseGitState,
-    registry: &EditorRegistry,
-) -> Result<Phase> {
+fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
     let mut edit_phase = Phase::new("版本修改");
+    let state = &ctx.state;
+    let registry = &ctx.registry;
+    if ctx.config_files.is_empty() {
+        // 首次发布的兜底文件也走执行计划，避免预览或分支校验失败时留下文件。
+        let path = ctx
+            .work_dir
+            .join("version.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        edit_phase.add(EditOperation::WriteFile {
+            description: format!("create {path}"),
+            path: path.clone(),
+            content: format!("{}\n", state.new_tag.trim_start_matches('v')),
+        });
+        edit_phase.add(GitOperation::Add {
+            path,
+            working_dir: ctx.work_dir.clone(),
+        });
+    }
 
-    for file_path in config_files {
+    for file_path in &ctx.config_files {
         let editor = registry
             .detect_editor(Path::new(file_path))
             .ok_or_else(|| ReleaseError::UnknownFileType {
