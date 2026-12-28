@@ -15,7 +15,7 @@ impl FileEditor for PyprojectEditor {
         &["pyproject.toml"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         let doc = toml_edit::ImDocument::parse(content)
             .map_err(|e| EditorError::ParseError(format!("pyproject.toml: {e}")))?;
         let item = doc

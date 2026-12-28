@@ -51,7 +51,7 @@ impl FileEditor for PythonVersionEditor {
         ]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         // 跳过多行文档字符串中的赋值示例。
         script_version(
             content,

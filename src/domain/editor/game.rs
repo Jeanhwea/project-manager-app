@@ -401,7 +401,7 @@ impl FileEditor for GameEditor {
         true
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         self.fields(content)
             .ok_or_else(|| EditorError::VersionNotFound(self.name().into()))
     }

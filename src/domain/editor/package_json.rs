@@ -54,7 +54,7 @@ impl FileEditor for PackageJsonEditor {
         &["package.json"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         json_version(content, self.name())
     }
 }

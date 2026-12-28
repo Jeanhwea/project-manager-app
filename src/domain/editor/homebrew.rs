@@ -25,7 +25,7 @@ impl FileEditor for HomebrewFormulaEditor {
             .unwrap_or(false)
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         // 以第一个正文声明的缩进为准，排除 resource 等嵌套块的版本。
         let indent = content
             .lines()

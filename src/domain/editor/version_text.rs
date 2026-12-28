@@ -14,7 +14,7 @@ impl FileEditor for VersionTextEditor {
         &["version.txt", "version"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         let trimmed = content.trim();
         let version = trimmed.strip_prefix('v').unwrap_or(trimmed);
         semver::Version::parse(version)

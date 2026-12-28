@@ -15,7 +15,7 @@ impl FileEditor for PomXmlEditor {
         &["pom.xml"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         let doc = Document::parse(content)
             .map_err(|e| EditorError::ParseError(format!("pom.xml: {e}")))?;
         let root = doc.root_element();

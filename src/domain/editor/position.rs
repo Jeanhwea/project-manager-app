@@ -60,14 +60,6 @@ impl VersionLocation {
         self.fields.push(Field { kind, range });
     }
 
-    /// 将正文中的偏移还原到带文件头的原文。
-    pub(super) fn shift(&mut self, offset: usize) {
-        for field in &mut self.fields {
-            field.range.start += offset;
-            field.range.end += offset;
-        }
-    }
-
     /// 读取项目版本时使用首个版本字段。
     pub(super) fn project_version(&self) -> Option<Range<usize>> {
         self.fields

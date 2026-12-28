@@ -11,18 +11,8 @@ pub trait FileEditor: Send + Sync {
     fn name(&self) -> &str;
     /// 该编辑器负责的文件名模式，可含 `{}` / `{parent}` 占位符。
     fn file_patterns(&self) -> &[&str];
-    /// 在不含 BOM 的正文中定位静态版本和对应的构建号。
-    fn locate(&self, content: &str) -> Result<VersionLocation>;
-
-    /// 文件读取、改写和二次校验始终使用包含原始 BOM 的字节偏移。
-    fn parse(&self, content: &str) -> Result<VersionLocation> {
-        let Some(body) = content.strip_prefix('\u{feff}') else {
-            return self.locate(content);
-        };
-        let mut location = self.locate(body)?;
-        location.shift(content.len() - body.len());
-        Ok(location)
-    }
+    /// 定位静态版本和对应的构建号。
+    fn parse(&self, content: &str) -> Result<VersionLocation>;
 
     /// 自动探测只关心是否有版本号可读。
     fn find_version(&self, content: &str) -> Option<Range<usize>> {

@@ -254,36 +254,3 @@ fn static_fields_keep_comments_examples_and_nested_resource_versions() {
         check_edit(file, source, &source.replace("1.0.0", "10.0.0"));
     }
 }
-
-#[test]
-fn utf8_bom_is_preserved_and_included_in_byte_offsets() {
-    for (file, raw) in [
-        ("version.txt", "v1.0.0\r\n"),
-        (
-            "package.json",
-            "{\"name\":\"车辆\",\"version\":\"1.0.0\"}\r\n",
-        ),
-        (
-            "Cargo.toml",
-            "[package]\nname = 'demo'\nversion = '1.0.0'\n",
-        ),
-        (
-            "gradle.properties",
-            "VERSION_NAME=1.0.0\r\nVERSION_CODE=9\r\n",
-        ),
-        ("version.py", "__version__ = '1.0.0'\n"),
-    ] {
-        let source = format!("\u{feff}{raw}");
-        let registry = EditorRegistry::default();
-        let editor = registry.detect_editor(Path::new(file)).unwrap();
-        let pos = editor.find_version(&source).unwrap();
-        assert_eq!(&source[pos], "1.0.0", "{file}");
-        check_edit(
-            file,
-            &source,
-            &source
-                .replace("1.0.0", "10.0.0")
-                .replace("CODE=9", "CODE=10"),
-        );
-    }
-}

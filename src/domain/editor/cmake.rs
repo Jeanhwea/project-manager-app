@@ -20,7 +20,7 @@ impl FileEditor for CMakeListsEditor {
         true
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         let mut version = None;
         let mut code = None;
         // 注释、括号参数和引号字符串整体匹配，里面的命令示例不会参与定位。

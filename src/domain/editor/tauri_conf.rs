@@ -19,7 +19,7 @@ impl FileEditor for TauriConfEditor {
         vec!["tauri.conf.json", "src-tauri/tauri.conf.json"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         json_version(content, self.name())
     }
 }

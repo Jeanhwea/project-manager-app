@@ -33,7 +33,7 @@ impl FileEditor for CargoTomlEditor {
         vec!["Cargo.toml", "src-tauri/Cargo.toml"]
     }
 
-    fn locate(&self, content: &str) -> Result<VersionLocation> {
+    fn parse(&self, content: &str) -> Result<VersionLocation> {
         let doc = ImDocument::parse(content)
             .map_err(|e| EditorError::ParseError(format!("Cargo.toml: {e}")))?;
         let package = doc.get("package");
