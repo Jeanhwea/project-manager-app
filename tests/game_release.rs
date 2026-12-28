@@ -1,41 +1,9 @@
 //! 在独立的临时 Git 仓库中验证发版预览和项目配置优先级。
 
+mod common;
+
+use common::{invoke, run};
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
-
-fn invoke(dir: &Path, program: &str, args: &[&str]) -> Output {
-    Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        // 从 Git hook 启动测试时也要隔离临时仓库和原工作区。
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_AUTHOR_NAME", "pma")
-        .env("GIT_AUTHOR_EMAIL", "pma@example.invalid")
-        .env("GIT_COMMITTER_NAME", "pma")
-        .env("GIT_COMMITTER_EMAIL", "pma@example.invalid")
-        .output()
-        .unwrap()
-}
-
-fn run(dir: &Path, program: &str, args: &[&str]) -> String {
-    let output = invoke(dir, program, args);
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
 
 #[test]
 fn release_preview_uses_git_root_and_honors_explicit_file_selection() {
