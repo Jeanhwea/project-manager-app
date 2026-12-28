@@ -31,16 +31,6 @@ jobs:
             artifact_name: pma.exe
             asset_name: pma-windows-arm64
             archive_ext: zip
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact_name: pma
-            asset_name: pma-macos-x86_64
-            archive_ext: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact_name: pma
-            asset_name: pma-macos-arm64
-            archive_ext: tar.gz
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -90,9 +80,42 @@ jobs:
           path: output/${{ steps.meta.outputs.archive }}
           if-no-files-found: error
 
+  # 两个架构共用一台 macOS runner，减少排队并复用构建脚本和过程宏。
+  build-macos:
+    name: Build (macOS arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          cargo build --locked --release --bin pma \
+            --target aarch64-apple-darwin \
+            --target x86_64-apple-darwin
+
+      - name: Package artifacts
+        run: |
+          mkdir -p output
+          tar -czf "output/pma-macos-arm64-${GITHUB_REF_NAME}.tar.gz" -C target/aarch64-apple-darwin/release pma
+          tar -czf "output/pma-macos-x86_64-${GITHUB_REF_NAME}.tar.gz" -C target/x86_64-apple-darwin/release pma
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pma-macos
+          path: output/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
   release:
     name: Create Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
