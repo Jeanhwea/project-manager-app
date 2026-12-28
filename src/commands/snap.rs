@@ -21,10 +21,17 @@ pub enum SnapshotError {
 
 /// `pma snap` 的子命令：创建（create）、列出（list/ls）、恢复（restore/rs）
 #[derive(Debug, clap::Subcommand)]
+#[command(after_help = "在项目根目录使用快照
+  pma snap create --dry-run .         # 预览暂存和提交
+  pma snap list .                     # 查看快照编号
+  pma snap restore \"#0\" --dry-run .   # 预览切换到最新快照，保留引号")]
 pub enum SnapArgs {
+    /// 暂存项目改动并提交为快照，必要时初始化 Git 仓库
     Create(CreateArgs),
+    /// 按从新到旧的顺序列出快照
     #[command(visible_alias = "ls")]
     List(ListArgs),
+    /// 检出指定快照的提交，HEAD 将处于分离状态
     #[command(visible_alias = "rs")]
     Restore(RestoreArgs),
 }
@@ -34,41 +41,31 @@ pub enum SnapArgs {
 pub struct CreateArgs {
     #[arg(
         default_value = ".",
-        help = "Path to the project to snapshot, defaults to current directory"
+        help = "项目根目录，缺少 .git 时会在这里初始化仓库"
     )]
     pub path: String,
-    #[arg(
-        long,
-        default_value = "false",
-        help = "Dry run: show what would be changed without making any modifications"
-    )]
+    #[arg(long, default_value = "false", help = "预览创建快照的 Git 操作")]
     pub dry_run: bool,
 }
 
 /// `pma snap list`：列出项目的历史快照
 #[derive(Debug, clap::Args)]
 pub struct ListArgs {
-    #[arg(
-        default_value = ".",
-        help = "Path to the project, defaults to current directory"
-    )]
+    #[arg(default_value = ".", help = "项目根目录")]
     pub path: String,
 }
 
 /// `pma snap restore`：把工作区切到某个快照；恢复前未提交的改动由 git checkout 自行处理
 #[derive(Debug, clap::Args)]
 pub struct RestoreArgs {
-    #[arg(help = "Snapshot reference (e.g. snap-000001, #0, or commit hash)")]
+    #[arg(help = "快照名、带引号的序号或提交哈希，如 snap-000001 或 \"#0\"")]
     pub snapshot: String,
-    #[arg(
-        default_value = ".",
-        help = "Path to the project, defaults to current directory"
-    )]
+    #[arg(default_value = ".", help = "项目根目录")]
     pub path: String,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be changed without making any modifications"
+        help = "预览将检出的提交，保留当前工作区"
     )]
     pub dry_run: bool,
 }

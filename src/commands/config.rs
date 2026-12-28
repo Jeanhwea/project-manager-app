@@ -14,11 +14,11 @@ use std::path::PathBuf;
 /// `pma config` 的子命令：初始化（init）、查看配置（show）、查看路径（path）
 #[derive(Debug, clap::Subcommand)]
 pub enum ConfigArgs {
-    /// Initialize a default configuration file
+    /// 创建用户配置目录及默认的 config.toml 和 gitlab.toml
     Init,
-    /// Show current configuration
+    /// 查看当前生效的配置，文件缺失时显示默认值
     Show,
-    /// Show configuration file path
+    /// 显示用户配置目录的路径
     Path,
 }
 

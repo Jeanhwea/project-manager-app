@@ -184,15 +184,23 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
 
 /// `pma branch` 的子命令集合，别名见各变体上的 visible_alias
 #[derive(Debug, clap::Subcommand)]
+#[command(after_help = "示例
+  pma branch list .              # 查看当前仓库的本地分支
+  pma branch clean --dry-run .   # 预览清理计划，可能访问远端")]
 pub enum BranchArgs {
+    /// 列出本地分支并标出当前分支
     #[command(visible_alias = "ls")]
     List(BranchListArgs),
+    /// 清理已合并的本地和远端分支，以及失效的跟踪引用
     #[command(visible_alias = "cl", visible_alias = "pr")]
     Clean(BranchCleanArgs),
+    /// 切换到已有的本地分支，分支不存在时跳过
     #[command(visible_alias = "sw")]
     Switch(BranchSwitchArgs),
+    /// 重命名本地分支，保留远端分支名
     #[command(visible_alias = "rn")]
     Rename(BranchRenameArgs),
+    /// 逐个切换并拉取其他本地分支，最后切回原分支
     #[command(visible_alias = "a")]
     All(BranchAllArgs),
 }
@@ -207,6 +215,12 @@ pub struct BranchListArgs {
 /// `branch clean` 的参数：`remote` 只决定 C/B 类分支 `push --delete` 打向哪个 remote，
 /// D/E 类按各自跟踪引用所属的 remote 逐个清理
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma branch clean --dry-run .    # 检查将删除的分支和跟踪引用
+  pma clean --dry-run ./repos     # 在多个仓库中预览相同操作
+
+默认清理已合并到 master、main、develop 或 dev 的非保护分支。
+即使指定 -r，也可能删除其他远端的分支。请核对预览中的 git push <远端> --delete 操作。")]
 pub struct BranchCleanArgs {
     #[command(flatten)]
     pub repo_path: RepoPathArgs,
@@ -214,27 +228,27 @@ pub struct BranchCleanArgs {
         long,
         short,
         default_value = "origin",
-        help = "Remote name for deleting remote branches"
+        help = "删除与本地分支同名的远端分支时优先使用的远端"
     )]
     pub remote: String,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be deleted without actually deleting"
+        help = "查询远端并预览清理计划，不删除任何分支或引用"
     )]
     pub dry_run: bool,
     #[arg(
         short = 'D',
         long = "delete-unmerged",
         default_value = "false",
-        help = "Also delete B-class branches (branches not merged into master/dev)"
+        help = "强制删除未合并的本地分支及对应的远端分支"
     )]
     pub delete_unmerged: bool,
     #[arg(
         short = 'y',
         long = "yes",
         default_value = "false",
-        help = "Skip confirmation prompt for Branches Clean"
+        help = "清理超过 10 条孤立跟踪引用时跳过确认"
     )]
     pub yes: bool,
 }
@@ -242,7 +256,7 @@ pub struct BranchCleanArgs {
 /// `branch switch` 的参数：分支必须已存在，否则跳过而不创建
 #[derive(Debug, clap::Args)]
 pub struct BranchSwitchArgs {
-    #[arg(help = "Branch name to switch to")]
+    #[arg(help = "要切换到的本地分支名")]
     pub branch: String,
     #[command(flatten)]
     pub repo_path: RepoPathArgs,
@@ -251,9 +265,9 @@ pub struct BranchSwitchArgs {
 /// `branch rename` 的参数：只改本地分支名，不触碰远端分支
 #[derive(Debug, clap::Args)]
 pub struct BranchRenameArgs {
-    #[arg(help = "Old branch name")]
+    #[arg(help = "原本地分支名")]
     pub old_name: String,
-    #[arg(help = "New branch name")]
+    #[arg(help = "新本地分支名")]
     pub new_name: String,
     #[command(flatten)]
     pub repo_path: RepoPathArgs,

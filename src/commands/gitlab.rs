@@ -45,37 +45,37 @@ pub enum GitlabApiError {
 /// `pma gitlab` 的子命令：登录配置（login）与批量克隆（clone）
 #[derive(Debug, clap::Subcommand)]
 pub enum GitlabArgs {
+    /// 保存或更新 GitLab 服务器的访问令牌和克隆协议
     Login(LoginArgs),
+    /// 将群组内的项目批量克隆到当前目录
     Clone(CloneArgs),
 }
 
 /// `pma gitlab login`：新增一台 GitLab 服务器，或更新已有服务器的 token 与协议
 #[derive(Debug, clap::Args)]
 pub struct LoginArgs {
-    #[arg(long, short, help = "GitLab server URL (e.g. https://gitlab.com)")]
+    #[arg(long, short, help = "GitLab 服务器地址，如 https://gitlab.com")]
     pub url: String,
-    #[arg(long, short, help = "Personal access token")]
+    #[arg(long, short, help = "个人访问令牌，将以明文保存到 gitlab.toml")]
     // token 以明文落盘到 gitlab.toml，故该文件权限与备份策略需要用户自行注意
     pub token: String,
-    #[arg(
-        long,
-        default_value = "ssh",
-        help = "Protocol for clone operations (ssh or https)"
-    )]
+    #[arg(long, default_value = "ssh", help = "克隆协议，可选 ssh 或 https")]
     pub protocol: String,
 }
 
 /// `pma gitlab clone`：克隆 group 下的全部项目到当前目录；`group` 既可以是纯路径也可以是完整 URL
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma gitlab clone team/tools --dry-run    # 使用已配置的服务器查询群组项目")]
 pub struct CloneArgs {
-    #[arg(help = "Group path or full URL (e.g. mygroup or https://gitlab.example.com/mygroup)")]
+    #[arg(help = "群组路径或完整 URL，如 team/tools 或 https://gitlab.com/team/tools")]
     pub group: String,
-    #[arg(long, short, help = "Server URL override")]
+    #[arg(long, short, help = "指定已配置的 GitLab 服务器地址")]
     pub server: Option<String>,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be changed without making any modifications"
+        help = "通过 GitLab API 查询项目并预览克隆计划"
     )]
     pub dry_run: bool,
 }

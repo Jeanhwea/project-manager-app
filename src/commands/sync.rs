@@ -27,49 +27,54 @@ const SKIP_PULL_TAG: &str = "跳过拉取";
 
 /// `pma sync` 的参数集合
 #[derive(Debug, clap::Args)]
+#[command(after_help = "示例
+  pma sync --dry-run .                  # 预览当前仓库的拉取和推送
+  pma sync -a -j 4 --dry-run ./repos    # 并行预览多个仓库的所有本地分支
+
+即使不加 -a，也可能推送所有本地分支和标签。指定 -r 后仍会按上游配置执行 git pull。")]
 pub struct SyncArgs {
     #[command(flatten)]
     pub repo_path: RepoPathArgs,
-    #[arg(long, short, help = "Target remote name (e.g. origin, upstream)")]
+    #[arg(long, short, help = "指定目标远端名称，如 origin，默认选择所有远端")]
     pub remote: Option<String>,
     /// 未指定 `--remote` 时的取值开关；当前实现里 true / false 行为一致，都退化为全部 remote
     #[arg(
         long,
         short = 'A',
         default_value = "true",
-        help = "Push to all remotes when no remote is specified"
+        help = "未指定 --remote 时选择所有远端（默认开启）"
     )]
     pub all_remotes: bool,
     #[arg(
         long,
         short = 'a',
         default_value = "false",
-        help = "Sync all branches before pulling (pull current branch first)"
+        help = "先逐个切换并拉取其他本地分支，再回到当前分支同步"
     )]
     pub all_branches: bool,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show commands without executing"
+        help = "查询远端并预览计划，跳过实际拉取、切换和推送"
     )]
     pub dry_run: bool,
     #[arg(
         long,
         default_value = "false",
-        help = "Abort the whole sync on the first failed git operation instead of skipping it"
+        help = "首次操作失败时停止当前仓库的同步，其他仓库继续"
     )]
     pub fail_fast: bool,
     #[arg(
         long,
         short,
         default_value = "1",
-        help = "Parallel jobs across repositories: 1 = serial, 0 = auto (CPU threads), N >= 2 = N parallel"
+        help = "并行同步的仓库数，1 为串行，0 按 CPU 线程数选择"
     )]
     pub jobs: usize,
     #[arg(
         long,
         default_value = "30",
-        help = "Per-repository sync timeout in minutes (0 = no timeout)"
+        help = "单个仓库的执行超时（分钟），0 表示不限时"
     )]
     pub timeout: u64,
 }

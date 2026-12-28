@@ -17,10 +17,10 @@ const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 /// `pma self` 的子命令：升级自身（update/up）与查看版本（version/ver）
 #[derive(Debug, clap::Subcommand)]
 pub enum SelfManageArgs {
-    /// Update to the latest version from GitHub releases
+    /// 从 GitHub Releases 更新 pma，npm 安装时显示更新指令
     #[command(visible_alias = "up")]
     Update(UpdateArgs),
-    /// Display the current version
+    /// 显示当前版本、操作系统和架构
     #[command(visible_alias = "ver")]
     Version,
 }
@@ -32,13 +32,13 @@ pub struct UpdateArgs {
         long,
         short,
         default_value = "false",
-        help = "Force update even if already on the latest version"
+        help = "即使已是最新版本也执行更新"
     )]
     pub force: bool,
     #[arg(
         long,
         default_value = "false",
-        help = "Dry run: show what would be updated without downloading"
+        help = "查询最新版本并预览更新，跳过安装包的下载和替换"
     )]
     pub dry_run: bool,
 }

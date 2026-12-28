@@ -26,43 +26,49 @@ use std::path::PathBuf;
 
 /// `pma release` 的参数集合
 #[derive(Debug, clap::Args)]
+#[command(after_help = "发布预览（在 master 分支的仓库根目录执行）
+  pma release patch Cargo.toml --dry-run     # 补丁版本，如 1.2.3 → 1.2.4
+  pma release minor package.json --dry-run   # 次版本，如 1.2.3 → 1.3.0
+
+预览时请指定已有版本文件。自动探测不到文件时，即使加了 --dry-run 也会创建 version.txt。
+--init 直接写入 .pma.json 并退出，不受 --dry-run 控制。")]
 pub struct ReleaseArgs {
     #[arg(
         value_enum,
         default_value = "patch",
-        help = "Bump type: major, minor, patch"
+        help = "递增主版本（major）、次版本（minor）或补丁版本（patch）"
     )]
     pub bump_type: BumpType,
     /// 优先级：命令行 > `.pma.json` 的 files 字段 > 按编辑器候选路径自动探测
-    #[arg(help = "Files to update version (auto-detect if not specified)")]
+    #[arg(help = "待更新的版本文件，省略时先读取 .pma.json 的 files，再尝试自动探测")]
     pub files: Vec<String>,
     /// true 表示留在当前目录；默认会切到 git 根目录再定位版本文件
     #[arg(
         long,
         short = 'n',
         default_value = "false",
-        help = "Stay in current directory"
+        help = "使用当前目录作为项目根目录"
     )]
     pub no_root: bool,
     #[arg(
         long,
         short,
         default_value = "false",
-        help = "Force release even if not on master"
+        help = "允许在 master 以外的分支发布"
     )]
     pub force: bool,
-    #[arg(long, default_value = "false", help = "Skip pushing tags and branches")]
+    #[arg(long, default_value = "false", help = "仅在本地提交和打标签，跳过推送")]
     pub skip_push: bool,
-    #[arg(long, default_value = "false", help = "Dry run")]
+    #[arg(long, default_value = "false", help = "预览版本差异和 Git 操作")]
     pub dry_run: bool,
-    #[arg(long, short = 'm', help = "Custom commit message")]
+    #[arg(long, short = 'm', help = "追加到版本号之后的提交说明")]
     pub message: Option<String>,
-    #[arg(long, help = "Pre-release suffix (e.g. \"alpha\" -> v1.0.0-alpha)")]
+    #[arg(long, help = "预发布后缀，如 alpha 对应 v1.0.0-alpha")]
     pub pre_release: Option<String>,
     #[arg(
         long,
         default_value = "false",
-        help = "Initialize .pma.json with auto-detected files and exit"
+        help = "将自动探测的文件列表写入新建的 .pma.json 后退出"
     )]
     pub init: bool,
 }
