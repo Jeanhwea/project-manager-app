@@ -28,6 +28,132 @@ fn repository(files: &[(&str, &str)]) -> TempDir {
 }
 
 #[test]
+fn apps_discovery_and_release_use_the_same_static_manifests() {
+    let cargo = "[package]\nname = 'demo'\nversion = '0.1.5'\n[dependencies]\nlib = '0.1.5'\n";
+    let package = r#"{"version":"0.1.5","dependencies":{"lib":"0.1.5"}}"#;
+    let manifests = [
+        ("apps/auth/Cargo.toml", cargo),
+        ("apps/cli/Cargo.toml", cargo),
+        ("apps/client/Cargo.toml", cargo),
+        ("apps/desktop/package.json", package),
+        ("apps/desktop/src-tauri/Cargo.toml", cargo),
+        (
+            "apps/desktop/src-tauri/tauri.conf.json",
+            r#"{"version":"0.1.5"}"#,
+        ),
+        ("apps/mobile/package.json", package),
+        (
+            "apps/mobile/app.json",
+            r#"{"expo":{"version":"0.1.5","extra":{"version":"0.1.5"}}}"#,
+        ),
+        ("apps/web/package.json", package),
+    ];
+    let mut files = manifests.to_vec();
+    files.extend([
+        (".gitignore", "pnpm-lock.yaml\napps/generated/\n"),
+        ("apps/generated/package.json", package),
+        ("apps/web/node_modules/lib/package.json", package),
+        ("apps/tools/package.json", r#"{"private":true}"#),
+        ("apps/tools/app.json", r#"{"version":"9.9.9"}"#),
+        (
+            "apps/tools/src-tauri/tauri.conf.json",
+            r#"{"version":"../package.json"}"#,
+        ),
+        (
+            "apps/tools/Cargo.toml",
+            "[package]\nversion.workspace = true\n",
+        ),
+        (
+            "apps/mobile/app.config.js",
+            "versionCode: androidVersionCode(config.version)",
+        ),
+        (
+            "apps/mobile/android/app/build.gradle",
+            "defaultConfig { versionName '0.1.5'; versionCode 1005 }",
+        ),
+        (
+            "scripts/format/package.json",
+            r#"{"private":true,"devDependencies":{"fmt":"0.1.5"}}"#,
+        ),
+    ]);
+    let temp = repository(&files);
+    let root = temp.path();
+    let init = run(root, PMA, &["release", "--init", "--dry-run"]);
+    let config: serde_json::Value = serde_json::from_str(&init).unwrap();
+    let expected = manifests.map(|(path, _)| path);
+    assert_eq!(config["files"], serde_json::json!(expected));
+    assert!(!root.join(".pma.json").exists());
+    let preview = run(root, PMA, &["release", "patch", "--dry-run"]);
+    assert!(preview.contains("v0.1.6"), "{preview}");
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+
+    run(root, PMA, &["release", "patch", "--skip-push"]);
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.6");
+    for (path, source) in files {
+        let content = if expected.contains(&path) {
+            source.replacen("0.1.5", "0.1.6", 1)
+        } else {
+            source.to_owned()
+        };
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            content,
+            "{path}"
+        );
+    }
+    assert!(!root.join("version.txt").exists());
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn subprojects_are_identified_by_static_manifests_in_any_directory_layout() {
+    let package = r#"{"version":"1.2.3"}"#;
+    let temp = repository(&[
+        ("package.json", r#"{"private":true,"workspaces":["ui/*"]}"#),
+        ("client/ui/package.json", package),
+        ("lib/native/CMakeLists.txt", "project(lib VERSION 1.2.3)"),
+        (
+            "modules/a/b/pom.xml",
+            "<project><version>1.2.3</version></project>",
+        ),
+        ("server/pyproject.toml", "[project]\nversion = '1.2.3'\n"),
+        ("server/src/__init__.py", "__version__ = '3.0.0'"),
+        (
+            "server/poetry/pyproject.toml",
+            "[project]\ndynamic = ['version']\n",
+        ),
+        ("third/vendor/lib/package.json", package),
+        ("ui/.cache/package.json", package),
+        ("ui/dist/package.json", package),
+        ("tools/.pma.json", r#"{"files":["package.json"]}"#),
+        ("tools/package.json", package),
+        ("tools/child/package.json", package),
+        ("docs/version.txt", "3.0.0"),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["release", "--init", "--dry-run"]);
+    let config: serde_json::Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(
+        config["files"],
+        serde_json::json!([
+            "client/ui/package.json",
+            "lib/native/CMakeLists.txt",
+            "modules/a/b/pom.xml",
+            "server/pyproject.toml",
+        ])
+    );
+    let preview = run(root, PMA, &["release", "--dry-run"]);
+    assert!(preview.contains("v1.2.4"), "{preview}");
+    assert!(!preview.contains("pnpm"), "{preview}");
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+
+    fs::write(root.join("package.json"), package).unwrap();
+    let init = run(root, PMA, &["release", "--init", "--dry-run"]);
+    let config: serde_json::Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(config["files"], serde_json::json!(["package.json"]));
+}
+
+#[test]
 fn minor_release_keeps_all_existing_formats_and_uses_highest_project_version() {
     // v1.6.7 支持的十种格式。最高版本放在中间，防止按文件顺序或字符串大小选基准。
     let files = [
@@ -139,6 +265,48 @@ fn assert_rejected_without_changes(root: &Path, args: &[&str], reason: &str) {
         tags
     );
     assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn independently_versioned_apps_require_a_release_selection() {
+    let temp = repository(&[
+        (
+            "apps/cli/Cargo.toml",
+            "[package]\nname='cli'\nversion='0.1.5'\n",
+        ),
+        ("apps/web/package.json", r#"{"version":"2.0.0"}"#),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["release", "--init", "--dry-run"]);
+    assert!(init.contains("apps/cli/Cargo.toml") && init.contains("apps/web/package.json"));
+    for flag in ["--dry-run", "--skip-push"] {
+        assert_rejected_without_changes(root, &["release", flag], ".pma.json");
+    }
+
+    run(
+        root,
+        PMA,
+        &["release", "patch", "apps/cli/Cargo.toml", "--skip-push"],
+    );
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.6");
+    assert_eq!(
+        git(root, &["diff", "--name-only", "HEAD~1", "HEAD"]),
+        "apps/cli/Cargo.toml"
+    );
+}
+
+#[test]
+fn malformed_subproject_manifest_does_not_trigger_a_partial_release() {
+    let temp = repository(&[
+        ("backend/pyproject.toml", "[project]\nversion = '1.2.3'\n"),
+        (
+            "frontend/package.json",
+            r#"{"version":"1.2.3","version":"1.2.4"}"#,
+        ),
+    ]);
+    for flag in ["--dry-run", "--skip-push"] {
+        assert_rejected_without_changes(temp.path(), &["re", flag], "frontend/package.json");
+    }
 }
 
 #[test]
@@ -262,6 +430,132 @@ fn cargo_release_updates_the_manifest_and_lockfile_in_the_same_commit() {
     assert_eq!(
         git(root, &["diff", "--name-only", "HEAD~1", "HEAD"]),
         "Cargo.lock\nCargo.toml"
+    );
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn cargo_locks_include_the_shared_crate_even_when_it_is_listed_last() {
+    let temp = repository(&[
+        (
+            ".pma.json",
+            r#"{"files":["apps/client/Cargo.toml","apps/auth/Cargo.toml"]}"#,
+        ),
+        (
+            "apps/client/Cargo.toml",
+            "[package]\nname='client'\nversion='0.1.5'\nedition='2021'\n[dependencies]\nauth={path='../auth'}\n",
+        ),
+        ("apps/client/src/lib.rs", ""),
+        (
+            "apps/auth/Cargo.toml",
+            "[package]\nname='auth'\nversion='0.1.5'\nedition='2021'\n",
+        ),
+        ("apps/auth/src/lib.rs", ""),
+        ("apps/other/package.json", r#"{"version":"2.0.0"}"#),
+    ]);
+    let root = temp.path();
+    let client = root.join("apps/client");
+    run(&client, "cargo", &["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(client.join("Cargo.lock")).unwrap();
+    git(root, &["add", "apps/client/Cargo.lock"]);
+    git(root, &["commit", "-m", "lock dependencies"]);
+
+    run(root, PMA, &["release", "--skip-push"]);
+    assert_eq!(
+        fs::read_to_string(client.join("Cargo.lock")).unwrap(),
+        lock.replace("0.1.5", "0.1.6")
+    );
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.6");
+    assert_eq!(
+        git(root, &["diff", "--name-only", "HEAD~1", "HEAD"]),
+        "apps/auth/Cargo.toml\napps/client/Cargo.lock\napps/client/Cargo.toml"
+    );
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn virtual_cargo_workspace_refreshes_its_shared_lock_once() {
+    let workspace = "[workspace]\nresolver='2'\nmembers=['crates/*']\n";
+    let temp = repository(&[
+        ("Cargo.toml", workspace),
+        (
+            "crates/ui/Cargo.toml",
+            "[package]\nname='ui'\nversion='1.2.3'\nedition='2021'\n",
+        ),
+        ("crates/ui/src/lib.rs", ""),
+        (
+            "crates/api/Cargo.toml",
+            "[package]\nname='api'\nversion='1.2.3'\nedition='2021'\n",
+        ),
+        ("crates/api/src/lib.rs", ""),
+    ]);
+    let root = temp.path();
+    run(root, "cargo", &["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    git(root, &["add", "Cargo.lock"]);
+    git(root, &["commit", "-m", "lock dependencies"]);
+
+    let preview = run(root, PMA, &["re", "--dry-run"]);
+    assert_eq!(
+        preview.matches("cargo update --workspace").count(),
+        1,
+        "{preview}"
+    );
+    run(root, PMA, &["re", "--skip-push"]);
+    assert_eq!(
+        fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+        workspace
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        lock.replace("1.2.3", "1.2.4")
+    );
+    assert_eq!(
+        git(root, &["diff", "--name-only", "HEAD~1", "HEAD"]),
+        "Cargo.lock\ncrates/api/Cargo.toml\ncrates/ui/Cargo.toml"
+    );
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn shared_locks_require_a_workspace_inside_the_selected_root() {
+    let js = r#"{"version":"1.2.3"}"#;
+    let py = "[project]\nversion = '1.2.3'\n";
+    let temp = repository(&[
+        (
+            "web/package.json",
+            r#"{"private":true,"workspaces":["libs/*"]}"#,
+        ),
+        ("web/package-lock.json", "{}"),
+        ("web/libs/a/package.json", js),
+        ("web/libs/b/package.json", js),
+        ("ui/pnpm-workspace.yaml", "packages:\n  - widgets/*\n"),
+        ("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ("ui/widgets/button/package.json", js),
+        (
+            "analytics/pyproject.toml",
+            "[tool.uv.workspace]\nmembers = ['lib']\n",
+        ),
+        ("analytics/uv.lock", "version = 1\n"),
+        ("analytics/lib/pyproject.toml", py),
+        ("unrelated/package.json", r#"{"private":true}"#),
+        ("unrelated/yarn.lock", ""),
+        ("unrelated/client/package.json", js),
+    ]);
+    let root = temp.path();
+    let preview = run(root, PMA, &["re", "--dry-run"]);
+    for lock in ["package-lock.json", "pnpm-lock.yaml", "uv.lock"] {
+        assert_eq!(preview.matches(lock).count(), 1, "{preview}");
+    }
+    assert!(!preview.contains("yarn.lock"), "{preview}");
+    let local = run(
+        &root.join("web/libs"),
+        PMA,
+        &["re", "--no-root", "--dry-run"],
+    );
+    assert!(
+        local.contains("v1.2.4") && !local.contains("package-lock.json"),
+        "{local}"
     );
     assert!(git(root, &["status", "--porcelain"]).is_empty());
 }

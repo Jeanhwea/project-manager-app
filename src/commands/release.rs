@@ -27,10 +27,12 @@ use std::path::PathBuf;
 #[derive(Debug, clap::Args)]
 #[command(after_help = "发布预览（在 master 分支的仓库根目录执行）
   pma release --init --dry-run               # 查看自动发现的文件清单
-  pma release patch --dry-run                # 预览游戏版本和各平台构建号
+  pma release patch --dry-run                # 预览版本、构建号和锁文件操作
   pma release patch Cargo.toml --dry-run     # 补丁版本，如 1.2.3 → 1.2.4
   pma release minor package.json --dry-run   # 次版本，如 1.2.3 → 1.3.0
 
+根项目没有静态版本时，自动查找 Git 仓库中的子项目清单。
+子项目版本不一致时，请用 .pma.json 或文件参数指定发布范围。
 自动识别 Cocos、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
 构建号随版本递增，变量和模板由原构建系统处理。")]
 pub struct ReleaseArgs {
@@ -255,6 +257,7 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
         });
     }
 
+    let mut changed_files = Vec::new();
     for file_path in &ctx.config_files {
         let editor = registry
             .detect_editor(Path::new(file_path))
@@ -291,12 +294,14 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
         if let Some(diff) = compute_line_diff(file_path, &original, &edited) {
             edit_phase.add_message(diff);
         }
+        changed_files.push(file_path.as_str());
+    }
 
-        // lockfile 交给各自的包管理器重算，避免提交与新版本号不一致的锁文件
-        add_lockfile_operations(&mut edit_phase, file_path);
-
+    // 先写完所有清单，再让包管理器读取本地路径依赖，避免锁文件受清单顺序影响。
+    add_lockfile_operations(&mut edit_phase, &ctx.work_dir, &changed_files);
+    for file_path in changed_files {
         edit_phase.add(GitOperation::Add {
-            path: file_path.clone(),
+            path: file_path.to_owned(),
             working_dir: PathBuf::from("."),
         });
     }
