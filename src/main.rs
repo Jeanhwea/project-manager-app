@@ -12,19 +12,48 @@ mod model;
 mod utils;
 
 use crate::error::AppError;
-use clap::Parser;
+use crate::utils::report;
+use clap::{CommandFactory, FromArgMatches};
 use std::error::Error;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let cli = cli::Cli::parse();
-    match cli::dispatch(cli) {
+    let mut command = cli::Cli::command();
+    if utils::output::plain_terminal() {
+        colored::control::set_override(false);
+        command = command.color(clap::ColorChoice::Never);
+    }
+    let matches = command.get_matches();
+    let cli = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    let start = cli.show_report().then(std::time::Instant::now);
+    if start.is_some() {
+        let mut args = &matches;
+        while let Some((_, nested)) = args.subcommand() {
+            args = nested;
+        }
+        let preview = args
+            .try_get_one::<bool>("dry_run")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false);
+        report::plan(0, preview);
+    }
+    let result = cli::dispatch(cli);
+    if let Some(start) = start {
+        report::finish(start.elapsed(), result.as_ref().err());
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // 已经处在失败路径上，写 stderr 失败不应再引发 panic
-            let mut stderr = std::io::stderr();
-            render_error_chain(&err, &mut stderr);
+            // 同一交互终端已显示失败详情，重定向时仍提供独立 stderr 诊断。
+            if start.is_none()
+                || !std::io::stdout().is_terminal()
+                || !std::io::stderr().is_terminal()
+            {
+                render_error_chain(&err, &mut std::io::stderr());
+            }
             ExitCode::FAILURE
         }
     }
@@ -32,10 +61,19 @@ fn main() -> ExitCode {
 
 // 逐层展开 source()，让用户看到一条错误链而不是只剩最外层那句话
 fn render_error_chain<W: Write>(err: &AppError, w: &mut W) {
-    let _ = writeln!(w, "error: {}", err);
+    let _ = writeln!(
+        w,
+        "{}  {}",
+        utils::output::Status::Error.stderr_label(),
+        utils::command_line::redact(&err.to_string())
+    );
     let mut current: Option<&dyn Error> = err.source();
     while let Some(cause) = current {
-        let _ = writeln!(w, "caused by: {}", cause);
+        let _ = writeln!(
+            w,
+            "caused by: {}",
+            utils::command_line::redact(&cause.to_string())
+        );
         current = cause.source();
     }
 }

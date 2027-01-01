@@ -22,7 +22,6 @@ pub enum DisplayMessage {
         value: String,
     },
     Diff {
-        file: String,
         old_start: usize,
         new_start: usize,
         old_lines: Vec<String>,
@@ -47,6 +46,11 @@ pub enum DisplayMessage {
 pub enum Step {
     Op(Operation),
     Msg(DisplayMessage),
+    /// 仅供明确互相独立的任务使用，每个任务内部仍按顺序执行。
+    Parallel {
+        jobs: usize,
+        tasks: Vec<Vec<Operation>>,
+    },
 }
 
 /// 往编排对象里追加操作/消息的统一抽象，`Phase` 与 `ExecutionPlan` 都实现它
@@ -98,6 +102,24 @@ impl Phase {
     pub fn add(&mut self, op: impl Into<Operation>) {
         self.steps.push(Step::Op(op.into()));
         self.operation_count += 1;
+    }
+
+    /// 并发度为 1 或只有一个任务时沿用串行的输出与错误处理。
+    pub fn add_parallel(&mut self, jobs: usize, tasks: Vec<Vec<Operation>>) {
+        let jobs = jobs.min(tasks.len());
+        if jobs <= 1 {
+            for op in tasks.into_iter().flatten() {
+                self.add(op);
+            }
+        } else {
+            self.operation_count += tasks.iter().map(Vec::len).sum::<usize>();
+            self.steps.push(Step::Parallel { jobs, tasks });
+        }
+    }
+
+    /// 供计划编排时分离并发刷新和串行暂存。
+    pub fn into_steps(self) -> Vec<Step> {
+        self.steps
     }
 
     pub fn add_message(&mut self, msg: DisplayMessage) {
@@ -201,21 +223,32 @@ impl AddOperation for ExecutionPlan {
     }
 }
 
+/// 单步的实际结果。并发分支随 ExecutionResult 合并，阶段结束后归入报告。
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Done(String),
+    Failed {
+        command: String,
+        reason: String,
+        hint: Option<String>,
+    },
+    Skipped(String),
+}
+
 /// 计划执行后的汇总结果：成功数 + 失败明细，供调用方决定如何收尾
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
     executed: usize,
-    /// 容错模式下被降级为告警、未计入成功的步骤数
-    warnings: usize,
     errors: Vec<OperationError>,
+    pub(crate) outcomes: Vec<Outcome>,
 }
 
 impl ExecutionResult {
     pub fn new() -> Self {
         Self {
             executed: 0,
-            warnings: 0,
             errors: Vec::new(),
+            outcomes: Vec::new(),
         }
     }
 
@@ -227,10 +260,6 @@ impl ExecutionResult {
         self.executed
     }
 
-    pub fn warning_count(&self) -> usize {
-        self.warnings
-    }
-
     pub fn errors(&self) -> &[OperationError] {
         &self.errors
     }
@@ -239,18 +268,14 @@ impl ExecutionResult {
         self.executed += 1;
     }
 
-    pub fn add_warning(&mut self) {
-        self.warnings += 1;
-    }
-
     pub fn add_error(&mut self, err: OperationError) {
         self.errors.push(err);
     }
 
     pub fn merge(&mut self, other: ExecutionResult) {
         self.executed += other.executed;
-        self.warnings += other.warnings;
         self.errors.extend(other.errors);
+        self.outcomes.extend(other.outcomes);
     }
 }
 
@@ -260,31 +285,20 @@ impl Default for ExecutionResult {
     }
 }
 
-/// 单个操作的失败记录，description 是失败的那一步，recovery_hint 提示如何人工补救
+/// 单个操作的失败记录，description 是失败的那一步
 #[derive(Debug, Clone)]
 pub struct OperationError {
     description: String,
-    recovery_hint: Option<String>,
 }
 
 impl OperationError {
     pub fn new(description: impl Into<String>) -> Self {
         Self {
             description: description.into(),
-            recovery_hint: None,
         }
-    }
-
-    pub fn with_recovery_hint(mut self, hint: impl Into<String>) -> Self {
-        self.recovery_hint = Some(hint.into());
-        self
     }
 
     pub fn description(&self) -> &str {
         &self.description
-    }
-
-    pub fn recovery_hint(&self) -> Option<&str> {
-        self.recovery_hint.as_deref()
     }
 }

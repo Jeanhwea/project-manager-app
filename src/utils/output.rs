@@ -2,21 +2,84 @@
 //! 除常规打印外还提供 capture 机制——把本线程的输出收集到 `Vec<String>`，
 //! 供并行任务先攒后打（避免多仓库输出互相穿插）和测试断言使用。
 
-use colored::Colorize;
-use std::cell::RefCell;
-use std::io::Write;
+use colored::{Color, Colorize};
+use std::cell::{Cell, RefCell};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 const LABEL_WIDTH: usize = 8;
-const HEADER_BAR_WIDTH: usize = 60;
+/// 实际执行的命令和详细模式的查询共用同一标记。
+pub(super) const EXECUTE: &str = "==>";
+const PREVIEW: &str = "~~>";
+
+/// 在管道、CI、基础终端及显式禁色时只输出普通文本。
+pub fn plain_terminal() -> bool {
+    !std::io::stdout().is_terminal()
+        || std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("CI").is_some()
+        || std::env::var("TERM").is_ok_and(|term| term.eq_ignore_ascii_case("dumb"))
+}
+
+/// 标准输出和错误流共享状态词与颜色，只有标签本身着色。
+#[derive(Clone, Copy)]
+pub enum Status {
+    Success,
+    Warning,
+    Error,
+    Info,
+    Skip,
+}
+
+impl Status {
+    pub(super) fn label(self, color: bool) -> String {
+        let (name, fg) = match self {
+            Self::Success => ("OK", Color::Green),
+            Self::Warning => ("WARN", Color::Yellow),
+            Self::Error => ("ERROR", Color::Red),
+            Self::Info => ("INFO", Color::Cyan),
+            Self::Skip => ("SKIP", Color::Yellow),
+        };
+        if color {
+            name.color(fg).bold().to_string()
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn print(self, msg: &str) {
+        print_line(&format!(
+            "{}  {}",
+            self.label(true),
+            super::command_line::redact(msg)
+        ));
+    }
+
+    /// stderr 可能被单独重定向，不能只依赖 stdout 的终端检测。
+    pub fn stderr_label(self) -> String {
+        self.label(std::io::stderr().is_terminal())
+    }
+}
 
 /// 输出捕获容器：线程安全，可被并行任务共享后由主线程统一 flush
 pub type OutputSink = Arc<Mutex<Vec<String>>>;
 
 // thread_local 而非全局：并行任务的捕获互不干扰，谁开启谁生效
 thread_local! {
+    static TASK: Cell<Option<TaskNumber>> = const { Cell::new(None) };
     static CAPTURE_SINK: RefCell<Option<OutputSink>> = const { RefCell::new(None) };
+}
+
+/// 耗时保留短命令的毫秒精度。
+pub fn format_elapsed(elapsed: Duration) -> String {
+    match elapsed.as_millis() {
+        0 => "不足 1 毫秒".into(),
+        ms @ 1..=999 => format!("{ms} 毫秒"),
+        1000..=59999 => format!("{:.2} 秒", elapsed.as_secs_f64()),
+        _ => super::format_duration(elapsed.as_secs()),
+    }
 }
 
 // 保证 stdout 的写入以块为单位原子输出，避免并行任务的输出交错撕裂
@@ -56,7 +119,67 @@ pub fn current_sink() -> Option<OutputSink> {
     CAPTURE_SINK.with(|slot| slot.borrow().clone())
 }
 
-/// 显式指定 sink 的输出通道：有 sink 就收集，没有就直接打到 stdout
+/// 同一个并发组共用编号宽度，按总任务数而非当前批次或并发上限计算。
+#[derive(Clone, Copy)]
+pub struct TaskNumber {
+    pub index: usize,
+    pub total: usize,
+}
+
+impl TaskNumber {
+    /// 标记后的编号右对齐。
+    pub(crate) fn aligned(self) -> String {
+        format!(
+            "{:>width$}",
+            self.index,
+            width = self.total.to_string().len()
+        )
+    }
+
+    // 行首编号从第一列开始，补空格到分隔符前。
+    fn row(self, text: &str) -> String {
+        format!(
+            "{:<width$} | {text}",
+            self.index,
+            width = self.total.to_string().len()
+        )
+    }
+}
+
+/// 并发线程继承调用方的输出目标，管道读取线程沿用相同任务编号。
+pub fn with_task<T>(
+    number: Option<TaskNumber>,
+    sink: Option<OutputSink>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let previous = CAPTURE_SINK.replace(sink);
+    let old = TASK.replace(number);
+    let result = f();
+    TASK.set(old);
+    CAPTURE_SINK.replace(previous);
+    result
+}
+
+/// 读取当前任务编号，串行命令没有编号。
+pub fn task_number() -> Option<TaskNumber> {
+    TASK.get()
+}
+
+/// 过滤终端控制序列与敏感 URL 凭据。
+pub fn clean_line(line: &str) -> String {
+    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]").unwrap()
+    });
+    let text = ANSI.replace_all(line, "");
+    super::command_line::redact(&text).into_owned()
+}
+
+/// 命令正常完成后输出子进程日志。
+pub fn child_line(line: &str) {
+    print_line(&clean_line(line));
+}
+
+/// 显式指定 sink 的输出通道。
 pub fn emit_line(sink: Option<&OutputSink>, line: &str) {
     match sink {
         Some(sink) => sink_lock(sink).push(line.to_string()),
@@ -72,231 +195,91 @@ pub struct ProgressCount {
     pub in_flight: usize,
 }
 
-/// 渲染单行进度；总数可能小于已完成数（如任务被提前剪枝），所以剩余量用 saturating_sub
+/// 按总仓库数对齐进度，完成后省略进行中计数。
 pub fn format_progress(done: usize, total: usize, in_flight: usize) -> String {
-    format!(
-        "进度 {}/{} · 进行中 {} · 剩余 {}",
-        done,
-        total,
-        in_flight,
-        total.saturating_sub(done)
-    )
-}
-
-pub fn parallel_start(total: usize, jobs: usize) {
-    let text = format!("并行同步开始: {} 个仓库, 并发度 {}", total, jobs);
-    print_line(&format!(
-        "{} {}",
-        style_text(symbols::PROGRESS_PREFIX, TAG_CYAN),
-        style_text(&text, BODY_DIM)
-    ));
+    let width = total.to_string().len();
+    let mut text = format!("进度 {done:>width$}/{total}");
+    if in_flight > 0 {
+        text.push_str(&format!(" / 进行中 {in_flight:>width$}"));
+    }
+    text
 }
 
 /// 把若干行已攒下的输出连同可选的进度行一次性写出（持短暂的输出锁）
-pub fn flush_block(lines: &[String], progress: Option<ProgressCount>) {
+pub fn flush_block(lines: &[String], progress: impl FnOnce() -> Option<ProgressCount>) {
+    // 完成计数和写出同一块日志共用锁，防止后完成的线程抢先打印导致进度倒退。
+    let _guard = output_lock();
+    let progress = progress();
     if lines.is_empty() && progress.is_none() {
         return;
     }
-    let _guard = output_lock();
     let mut stdout = std::io::stdout().lock();
-    if let Some(progress) = &progress {
-        let text = format_progress(progress.done, progress.total, progress.in_flight);
-        let _ = writeln!(
-            stdout,
-            "{} {}",
-            style_text(symbols::PROGRESS_PREFIX, TAG_CYAN),
-            style_text(&text, BODY_DIM)
-        );
-    }
     for line in lines {
         let _ = writeln!(stdout, "{}", line);
+    }
+    if let Some(progress) = &progress {
+        let text = format_progress(progress.done, progress.total, progress.in_flight);
+        let _ = writeln!(stdout, "{}  {text}", Status::Info.label(true));
     }
     let _ = stdout.flush();
 }
 
-mod symbols {
-    pub const RESULT_PREFIX: &str = "<==";
-    pub const COMMAND_PREFIX: &str = "==>";
-    pub const DRY_COMMAND_PREFIX: &str = "~~>";
-    pub const HEADER_PREFIX: &str = "===";
-    pub const SECTION_PREFIX: &str = "##";
-    pub const PROGRESS_PREFIX: &str = ">>>";
-    pub const DRY_RUN_LABEL: &str = "[DRY]";
-    pub const HEADER_FILL_CHAR: char = '=';
-    pub const REMOVED_LINE_PREFIX: char = '-';
-    pub const ADDED_LINE_PREFIX: char = '+';
-}
-
-#[derive(Clone, Copy)]
-enum Color {
-    Green,
-    Red,
-    Yellow,
-    Cyan,
-    Blue,
-    Magenta,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Style {
-    fg: Option<Color>,
-    bold: bool,
-    dim: bool,
-    underline: bool,
-}
-
-impl Style {
-    const fn plain() -> Self {
-        Self {
-            fg: None,
-            bold: false,
-            dim: false,
-            underline: false,
+fn print_line(line: &str) {
+    let sink = current_sink();
+    if let Some(number) = task_number() {
+        for part in line.lines() {
+            emit_line(sink.as_ref(), &number.row(part));
         }
-    }
-
-    const fn fg(c: Color) -> Self {
-        Self {
-            fg: Some(c),
-            ..Self::plain()
-        }
-    }
-
-    const fn bold(mut self) -> Self {
-        self.bold = true;
-        self
-    }
-
-    const fn dim(mut self) -> Self {
-        self.dim = true;
-        self
-    }
-
-    const fn underline(mut self) -> Self {
-        self.underline = true;
-        self
+    } else {
+        emit_line(sink.as_ref(), line);
     }
 }
 
-fn style_text(text: &str, style: Style) -> String {
-    let mut s = text.normal();
-    if let Some(c) = style.fg {
-        s = match c {
-            Color::Green => s.green(),
-            Color::Red => s.red(),
-            Color::Yellow => s.yellow(),
-            Color::Cyan => s.cyan(),
-            Color::Blue => s.blue(),
-            Color::Magenta => s.magenta(),
-        };
-    }
-    if style.bold {
-        s = s.bold();
-    }
-    if style.dim {
-        s = s.dimmed();
-    }
-    if style.underline {
-        s = s.underline();
-    }
-    s.to_string()
+/// 任务和阶段用短标题，预览与实际命令沿用各自的标记。
+pub fn heading(title: &str, preview: bool) {
+    let marker = if preview {
+        PREVIEW.magenta()
+    } else {
+        EXECUTE.blue()
+    };
+    print_line(&format!("{} {}", marker.bold(), clean_line(title).bold()));
 }
 
-fn print_line(s: &str) {
-    CAPTURE_SINK.with(|slot| {
-        if let Some(sink) = &*slot.borrow() {
-            sink_lock(sink).push(s.to_string());
-        } else {
-            println!("{}", s);
-        }
-    });
+fn repo_label(root: &Path, path: &Path) -> String {
+    crate::utils::path::format_path(path.strip_prefix(root).unwrap_or(path))
 }
 
-fn print_with_tag(tag: &str, tag_style: Style, body: &str, body_style: Style) {
-    print_line(&format!(
-        "{} {}",
-        style_text(tag, tag_style),
-        style_text(body, body_style)
-    ));
+/// 仓库清单和执行分组使用相同的序号、宽度和相对路径。
+pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
+    let number = TaskNumber { index, total };
+    print_line(&number.row(&clean_line(&repo_label(root, path))));
 }
 
-const TAG_BLUE: Style = Style::fg(Color::Blue).bold();
-const TAG_MAGENTA: Style = Style::fg(Color::Magenta).bold();
-const TAG_GREEN: Style = Style::fg(Color::Green).bold();
-const TAG_RED: Style = Style::fg(Color::Red).bold();
-const TAG_YELLOW: Style = Style::fg(Color::Yellow).bold();
-const TAG_CYAN: Style = Style::fg(Color::Cyan).bold();
-const TAG_DIM: Style = Style::plain().dim();
-
-const BODY_GREEN: Style = Style::fg(Color::Green);
-const BODY_RED: Style = Style::fg(Color::Red);
-const BODY_YELLOW: Style = Style::fg(Color::Yellow);
-const BODY_DIM: Style = Style::plain().dim();
-
-pub fn header(title: &str) {
-    let head = format!("{} {} ", symbols::HEADER_PREFIX, title);
-    let pad = HEADER_BAR_WIDTH.saturating_sub(display_width(&head));
-    let fill: String = std::iter::repeat_n(symbols::HEADER_FILL_CHAR, pad).collect();
-    print_line("");
-    print_line(&format!(
-        "{}{}",
-        style_text(&head, TAG_GREEN),
-        style_text(&fill, TAG_GREEN)
-    ));
+// 命令标记始终在第一列。任务编号跟在标记后，与子进程输出共用编号宽度。
+fn print_command(marker: colored::ColoredString, cmd: &str) {
+    let line = match task_number() {
+        Some(number) => format!("{marker} {} | {cmd}", number.aligned()),
+        None => format!("{marker} {cmd}"),
+    };
+    emit_line(current_sink().as_ref(), &line);
 }
 
-pub fn section(title: &str) {
-    print_line("");
-    print_line(&style_text(
-        &format!("{} {}", symbols::SECTION_PREFIX, title),
-        TAG_CYAN,
-    ));
-}
-
-/// 逐仓库输出的分隔头，序号宽度按 total 的位数对齐，便于扫一眼看出进度
-pub fn repo_header(index: usize, total: usize, path: &Path) {
-    let total_str = total.to_string();
-    let progress = format!("[{:>w$}/{}]", index, total, w = total_str.len());
-    // 浅色主题的终端下白字几乎不可见，进度标记改用加粗蓝色保证可读性
-    let progress = style_text(&progress, Style::fg(Color::Blue).bold());
-    let path_str = style_text(
-        &crate::utils::path::format_path(path),
-        Style::fg(Color::Cyan).underline(),
-    );
-    print_line("");
-    print_line(&format!("{} {}", progress, path_str));
-}
-
+/// 回显实际执行的命令。
 pub fn command(cmd: &str) {
-    let (_, body) = split_command_prefix(cmd);
-    print_with_tag(symbols::COMMAND_PREFIX, TAG_BLUE, body, BODY_YELLOW);
+    print_command(EXECUTE.cyan().bold(), cmd);
 }
 
+/// 回显预览中跳过执行的命令。
 pub fn dry_command(cmd: &str) {
-    let (_, body) = split_command_prefix(cmd);
-    print_with_tag(symbols::DRY_COMMAND_PREFIX, TAG_MAGENTA, body, BODY_YELLOW);
+    print_command(PREVIEW.magenta().bold(), cmd);
 }
 
 pub fn success(msg: &str) {
-    print_with_tag(symbols::RESULT_PREFIX, TAG_GREEN, msg, BODY_GREEN);
-}
-
-pub fn error(msg: &str) {
-    print_with_tag(symbols::RESULT_PREFIX, TAG_RED, msg, BODY_RED);
-}
-
-/// 把一个错误的 `source()` 链按 caused by 逐级打印
-pub fn error_chain(err: &(impl std::error::Error + ?Sized)) {
-    error(&err.to_string());
-    let mut current = err.source();
-    while let Some(cause) = current {
-        detail("caused by", &cause.to_string());
-        current = cause.source();
-    }
+    Status::Success.print(msg);
 }
 
 pub fn warning(msg: &str) {
-    print_with_tag(symbols::RESULT_PREFIX, TAG_YELLOW, msg, BODY_YELLOW);
+    Status::Warning.print(msg);
 }
 
 pub fn not_found(msg: &str) {
@@ -304,26 +287,23 @@ pub fn not_found(msg: &str) {
 }
 
 pub fn info(msg: &str) {
-    print_line(&format!(
-        "{} {}",
-        style_text(symbols::RESULT_PREFIX, TAG_CYAN),
-        msg
-    ));
+    Status::Info.print(msg);
 }
 
 pub fn skip(msg: &str) {
-    print_with_tag(symbols::RESULT_PREFIX, TAG_DIM, msg, BODY_DIM);
+    Status::Skip.print(msg);
 }
 
 pub fn item(label: &str, value: &str) {
-    let label = style_text(&pad_to_width(label, LABEL_WIDTH), TAG_GREEN);
-    let value = style_text(value, BODY_YELLOW);
-    print_line(&format!("{} {}", label, value));
+    print_line(&format!("{}  {}", pad_label(label).bold(), value));
 }
 
 pub fn detail(label: &str, value: &str) {
-    let label = style_text(&pad_to_width(label, LABEL_WIDTH + 2), TAG_DIM);
-    print_line(&format!("{} {}", label, value));
+    print_line(&format!(
+        "{}  {}",
+        pad_label(label),
+        super::command_line::redact(value)
+    ));
 }
 
 pub fn message(msg: &str) {
@@ -335,58 +315,18 @@ pub fn blank() {
 }
 
 pub fn removed_line(s: &str) {
-    print_line(&format!(
-        "{}{}",
-        symbols::REMOVED_LINE_PREFIX,
-        style_text(s, BODY_RED)
-    ));
+    print_line(&format!("-{s}").red().to_string());
 }
 
 pub fn added_line(s: &str) {
-    print_line(&format!(
-        "{}{}",
-        symbols::ADDED_LINE_PREFIX,
-        style_text(s, BODY_GREEN)
-    ));
+    print_line(&format!("+{s}").green().to_string());
 }
 
-pub fn dry_run_header(msg: &str) {
-    print_line("");
-    print_line(&format!(
-        "{} {}",
-        style_text(symbols::DRY_RUN_LABEL, TAG_MAGENTA),
-        style_text(msg, TAG_CYAN),
-    ));
-}
-
-/// 剥离操作描述里的 `[工作目录]` 前缀；命中时返回 Some(dir)，否则原样返回
-// 当前 command()/dry_command() 只用到后半段 body 用于回显，dir 预留给需要展示工作目录的场景
-fn split_command_prefix(cmd: &str) -> (Option<&str>, &str) {
-    if let Some(rest) = cmd.strip_prefix('[')
-        && let Some((dir, tail)) = rest.split_once(']')
-        && let Some(body) = tail.strip_prefix(' ')
-    {
-        (Some(dir), body)
-    } else {
-        (None, cmd)
-    }
-}
-
-// 终端里非 ASCII（主要是中文）按两列宽显示，对齐必须按显示宽度而非字符数算
-fn display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| if (c as u32) < 0x80 { 1 } else { 2 })
-        .sum()
-}
-
-// 超宽时不截断：宁可排版参差也不能丢掉标签或路径信息
-fn pad_to_width(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w >= width {
-        s.to_string()
-    } else {
-        format!("{}{}", s, " ".repeat(width - w))
-    }
+fn pad_label(label: &str) -> String {
+    format!(
+        "{label}{}",
+        " ".repeat(LABEL_WIDTH.saturating_sub(label.width()))
+    )
 }
 
 #[cfg(test)]
@@ -436,38 +376,94 @@ mod tests {
     // 这几组只验证在不同 sink/progress 组合下不 panic，并检查输出行本身
     #[test]
     fn test_flush_block_writes_lines() {
-        flush_block(&["line one".to_string(), "line two".to_string()], None);
-        flush_block(&[], None);
+        flush_block(&["line one".to_string(), "line two".to_string()], || None);
+        flush_block(&[], || None);
     }
 
     #[test]
     fn test_flush_block_with_progress_writes_progress_line() {
-        flush_block(
-            &["repo block".to_string()],
+        flush_block(&["repo block".to_string()], || {
             Some(ProgressCount {
                 done: 2,
                 total: 6,
                 in_flight: 2,
-            }),
-        );
-        flush_block(
-            &[],
+            })
+        });
+        flush_block(&[], || {
             Some(ProgressCount {
                 done: 6,
                 total: 6,
                 in_flight: 0,
-            }),
-        );
+            })
+        });
+    }
+
+    #[test]
+    fn elapsed_is_readable() {
+        assert_eq!(format_elapsed(Duration::ZERO), "不足 1 毫秒");
+        assert_eq!(format_elapsed(Duration::from_millis(37)), "37 毫秒");
+        assert_eq!(format_elapsed(Duration::from_millis(1250)), "1.25 秒");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "1 分 5 秒");
     }
 
     #[test]
     fn test_format_progress() {
-        assert_eq!(format_progress(3, 6, 1), "进度 3/6 · 进行中 1 · 剩余 3");
-        assert_eq!(format_progress(6, 6, 0), "进度 6/6 · 进行中 0 · 剩余 0");
+        assert_eq!(format_progress(3, 6, 1), "进度 3/6 / 进行中 1");
+        assert_eq!(format_progress(6, 6, 0), "进度 6/6");
     }
 
     #[test]
-    fn test_parallel_start_prints() {
-        parallel_start(6, 4);
+    fn task_numbers_align_across_batches_and_output_streams() {
+        for total in [9, 10, 12, 99, 100, 101, 1000] {
+            let width = total.to_string().len();
+            let sink = capture_start();
+            for index in [1, total] {
+                with_task(
+                    Some(TaskNumber { index, total }),
+                    Some(sink.clone()),
+                    || {
+                        command("git status");
+                        child_line("output");
+                        dry_command("git status");
+                    },
+                );
+            }
+            let lines = capture_finish();
+            assert_eq!(lines.len(), 6);
+            for (group, index) in lines.chunks_exact(3).zip([1, total]) {
+                let id = format!("{index:>width$}");
+                assert_eq!(
+                    group[0],
+                    format!("{} {id} | git status", "==>".cyan().bold())
+                );
+                assert_eq!(group[1], format!("{index:<width$} | output"));
+                assert_eq!(
+                    group[2],
+                    format!("{} {id} | git status", PREVIEW.magenta().bold())
+                );
+            }
+            assert_eq!(
+                format_progress(1, total, 1).chars().count(),
+                format_progress(total - 1, total, 1).chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn child_output_and_repo_entries_have_no_added_indent() {
+        capture_start();
+        child_line("Already up to date.");
+        child_line("  original padding");
+        repo_entry(1, 12, Path::new("work"), Path::new("work/api"));
+        repo_entry(12, 12, Path::new("work"), Path::new("work/tools"));
+        assert_eq!(
+            capture_finish(),
+            [
+                "Already up to date.",
+                "  original padding",
+                "1  | api",
+                "12 | tools",
+            ]
+        );
     }
 }

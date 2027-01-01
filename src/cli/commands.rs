@@ -20,7 +20,7 @@ use crate::error::Result;
 // 将同一份手册编入二进制，安装后无需访问源码目录或网络。
 const GUIDE: &str = include_str!("../../docs/agent-guide.md");
 
-/// 根命令，除子命令外不接受其他参数
+/// 根命令与全局输出选项
 #[derive(Parser)]
 #[command(name = "pma")]
 #[command(about = "管理一个或多个 Git 仓库，支持同步代码、清理分支和发布版本")]
@@ -32,6 +32,13 @@ const GUIDE: &str = include_str!("../../docs/agent-guide.md");
 #[command(version)]
 #[command(styles = crate::cli::styles())]
 pub struct Cli {
+    #[arg(
+        short = 'v',
+        long,
+        global = true,
+        help = "在 stderr 显示本地和远端 Git 查询命令"
+    )]
+    pub verbose: bool,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -40,7 +47,7 @@ pub struct Cli {
 #[derive(clap::Subcommand)]
 pub enum Commands {
     /// 输出 Agent 快速上手手册（Markdown）
-    #[command(visible_alias = "agent", after_long_help = GUIDE)]
+    #[command(after_long_help = GUIDE)]
     Guide,
 
     /// 查看当前分支、工作区状态、远端和最新标签
@@ -99,8 +106,26 @@ pub enum Commands {
     },
 }
 
+impl Cli {
+    /// 纯文档、版本和供脚本读取的输出不附加执行报告。
+    pub fn show_report(&self) -> bool {
+        match &self.command {
+            Commands::Guide
+            | Commands::SelfManage {
+                command: SelfManageArgs::Version,
+            }
+            | Commands::Config {
+                command: ConfigArgs::Path,
+            } => false,
+            Commands::Release(args) => !(args.init && args.dry_run),
+            _ => true,
+        }
+    }
+}
+
 /// 把解析后的子命令路由到对应实现，命令内部的失败统一以 `AppError` 上抛
 pub fn dispatch(cli: Cli) -> Result<()> {
+    crate::utils::command_line::set_verbose(cli.verbose);
     match cli.command {
         Commands::Guide => {
             crate::utils::output::message(GUIDE.trim_end());
@@ -128,15 +153,13 @@ mod tests {
     use clap::{CommandFactory, error::ErrorKind};
 
     #[test]
-    fn guide_and_alias_print_the_bundled_markdown() {
-        for name in ["guide", "agent"] {
-            let cli = Cli::try_parse_from(["pma", name]).unwrap();
-            output::capture_start();
-            let result = dispatch(cli);
-            let lines = output::capture_finish();
-            result.unwrap();
-            assert_eq!(lines.join("\n"), GUIDE.trim_end());
-        }
+    fn guide_prints_the_bundled_markdown() {
+        let cli = Cli::try_parse_from(["pma", "guide"]).unwrap();
+        output::capture_start();
+        let result = dispatch(cli);
+        let lines = output::capture_finish();
+        result.unwrap();
+        assert_eq!(lines.join("\n"), GUIDE.trim_end());
     }
 
     #[test]

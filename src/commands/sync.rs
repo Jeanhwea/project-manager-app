@@ -1,5 +1,5 @@
 //! 批量同步目录下的 Git 仓库：`pma sync` 对每个仓库依次做
-//! 「可选地 checkout 其它分支并 pull → pull 当前分支 → fetch tags → push 分支与 tag」。
+//! 「可选地 checkout 其它分支并 pull -> pull 当前分支 -> fetch tags -> push 分支与 tag」。
 //! 是否推送取决于 remote 类型与配置；仓库之间可由 `-j` 并发执行，单个仓库由 `--timeout` 限时。
 //!
 //! 拉取前先用 `git ls-remote --heads` 取远端真实分支表，避免本地残留的 tracking ref
@@ -17,7 +17,7 @@ use crate::domain::git::resolve_remote_name;
 use crate::engine::plan;
 use crate::error::{AppError, Result};
 use crate::model::git::{GitContext, Remote};
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase, Step};
+use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase};
 use crate::utils::output;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -66,13 +66,6 @@ pub struct SyncArgs {
     pub fail_fast: bool,
     #[arg(
         long,
-        short,
-        default_value = "1",
-        help = "并行同步的仓库数，1 为串行，0 按 CPU 线程数选择"
-    )]
-    pub jobs: usize,
-    #[arg(
-        long,
         default_value = "30",
         help = "单个仓库的执行超时（分钟），0 表示不限时"
     )]
@@ -109,7 +102,23 @@ impl SyncContext {
 
 impl MultiRepo for SyncArgs {
     type Context = SyncContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        let scope = if self.all_branches {
+            "全部分支"
+        } else {
+            "当前分支"
+        };
+        let mut title = format!("同步{scope}与标签");
+        if let Some(remote) = &self.remote {
+            title.push_str(&format!(" / 远端 {remote}"));
+        }
+        title
+    }
+
+    fn is_preview(&self) -> bool {
+        self.dry_run
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<SyncContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -147,10 +156,7 @@ impl MultiRepo for SyncArgs {
                 Some(heads) => {
                     live_remote_branches.insert(name.clone(), heads);
                 }
-                None => output::warning(&format!(
-                    "无法查询远端 {} 的分支列表，回退到本地跟踪引用",
-                    name
-                )),
+                None => output::warning(&format!("远端 {} 改用本地跟踪引用", name)),
             }
         }
 
@@ -293,35 +299,18 @@ impl MultiRepo for SyncArgs {
         Ok(plan)
     }
 
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
+    fn execute(&self, plan: &ExecutionPlan, repo: output::TaskNumber) -> Result<ExecutionResult> {
         // deadline 在每次 execute 开始时现算，所以限时是针对单个仓库的，不会被并发的其它仓库吃满
         let deadline = self
             .timeout_duration()
             .map(|timeout| std::time::Instant::now() + timeout);
-        let result = plan::run_plan_with_deadline(plan, deadline)?;
-
-        let skipped = count_skipped_pulls(plan);
-        if plan.dry_run() {
-            output::info(&format!(
-                "[DRY] 同步汇总: 跳过 {} 条拉取 (远端无对应分支)",
-                skipped
-            ));
-        } else {
-            output::info(&format!(
-                "同步汇总: 完成 {} 条操作 · 跳过 {} 条拉取 (远端无对应分支) · 失败降级 {} 条",
-                result.executed_count(),
-                skipped,
-                result.warning_count()
-            ));
-        }
-
-        Ok(result)
+        plan::run_plan_with_deadline(plan, deadline, Some(repo))
     }
 }
 
 /// 批量同步入口；`jobs` 直接透传给遍历骨架决定并发度
 pub fn run(args: SyncArgs) -> Result<()> {
-    crate::commands::run_multi_repo_cmd_with_jobs(&args, &args.repo_path, args.jobs)
+    crate::commands::run_multi_repo_cmd_with_jobs(&args, &args.repo_path, args.repo_path.jobs)
 }
 
 impl SyncArgs {
@@ -414,7 +403,9 @@ fn skip_pull_message(ctx: &SyncContext, remote: &str, branch: &str) -> String {
 }
 
 /// 统计计划里因"远端无对应分支"而跳过的拉取条数，不含"跳过推送"等其它跳过
+#[cfg(test)]
 fn count_skipped_pulls(plan: &ExecutionPlan) -> usize {
+    use crate::model::plan::Step;
     plan.phases()
         .iter()
         .flat_map(|phase| phase.steps())
@@ -436,12 +427,14 @@ fn skip_plan(msg: &str) -> Result<ExecutionPlan> {
 mod tests {
     use super::*;
     use crate::model::git::Branch;
+    use crate::model::plan::Step;
     use std::time::Duration;
 
     fn sync_args(timeout: u64) -> SyncArgs {
         SyncArgs {
             repo_path: RepoPathArgs {
                 max_depth: 3,
+                jobs: 1,
                 path: ".".to_string(),
             },
             remote: None,
@@ -449,7 +442,6 @@ mod tests {
             all_branches: false,
             dry_run: false,
             fail_fast: false,
-            jobs: 1,
             timeout,
         }
     }

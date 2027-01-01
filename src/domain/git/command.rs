@@ -18,6 +18,30 @@ impl GitCommandRunner {
     /// 执行 git 命令并返回 trim 后的 stdout；`dir` 为 None 时在进程当前目录执行，
     /// 退出码非 0 时转成 [`GitError::CommandFailed`]
     pub fn run_local(&self, args: &[&str], dir: Option<&Path>) -> Result<String> {
+        crate::utils::command_line::git_query(args, dir);
+        let result = self.capture(args, dir, false);
+        // 远端查询可能失败并触发回退，汇总始终记录，独立于日志详细程度。
+        if matches!(args, ["ls-remote", ..] | ["remote", "show", _, ..]) {
+            use crate::model::plan::Outcome;
+            let command = crate::utils::command_line::format("git", args, dir);
+            crate::utils::report::query(match &result {
+                Ok(_) => Outcome::Done(command),
+                Err(err) => Outcome::Failed {
+                    command,
+                    reason: err.to_string(),
+                    hint: None,
+                },
+            });
+        }
+        result
+    }
+
+    /// 计划中的操作已回显命令，只需转发实际输出。
+    pub(super) fn run_captured(&self, args: &[&str], dir: Option<&Path>) -> Result<String> {
+        self.capture(args, dir, true)
+    }
+
+    fn capture(&self, args: &[&str], dir: Option<&Path>, visible: bool) -> Result<String> {
         let mut ctx = ExecutionContext::new("git")
             .args(args.iter().copied())
             .output_mode(OutputMode::Capture);
@@ -30,15 +54,20 @@ impl GitCommandRunner {
             .execute(&ctx)
             .map_err(|e| GitError::CommandFailed(e.to_string()))?;
 
-        // 报错信息优先取 stderr：git 把失败原因写在 stderr，stdout 往往为空
         if !result.success {
-            let stderr = result.stderr.unwrap_or_default().trim().to_string();
-            return Err(GitError::CommandFailed(stderr));
+            return Err(GitError::CommandFailed(result.failure_details()));
+        }
+        if visible {
+            for stream in [&result.stdout, &result.stderr].into_iter().flatten() {
+                for line in stream.lines() {
+                    crate::utils::output::child_line(line);
+                }
+            }
         }
         Ok(result.stdout.unwrap_or_default().trim().to_string())
     }
 
-    /// 执行耗时较长的 git 命令：输出实时转发到终端，因此拿不到 stdout；
+    /// 执行耗时较长的 git 命令，成功时显示回显，失败时保留错误日志。
     /// 只有这个入口支持 `timeout`，超时单独映射成 [`GitError::Timeout`]
     pub fn run_streaming(
         &self,
@@ -64,10 +93,7 @@ impl GitCommandRunner {
         };
 
         if !result.success {
-            return Err(GitError::CommandFailed(format!(
-                "Git command exited with code {}",
-                result.exit_code
-            )));
+            return Err(GitError::CommandFailed(result.failure_details()));
         }
         Ok(())
     }

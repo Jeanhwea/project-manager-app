@@ -3,10 +3,9 @@
 use crate::commands::MultiRepo;
 use crate::commands::RepoPathArgs;
 use crate::domain::git::collect_context;
-use crate::engine::plan;
 use crate::error::Result;
 use crate::model::git::GitContext;
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult};
+use crate::model::plan::{DisplayMessage, ExecutionPlan};
 use std::path::Path;
 
 /// `pma status` 的命令行参数
@@ -27,7 +26,10 @@ pub(crate) struct StatusContext {
 
 impl MultiRepo for StatusArgs {
     type Context = StatusContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        "查看状态".into()
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<StatusContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -74,13 +76,9 @@ impl MultiRepo for StatusArgs {
 
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
-/// `pma status` 入口；按仓库串行执行
+/// `pma status` 入口；按仓库执行
 pub fn run(args: StatusArgs) -> Result<()> {
     crate::commands::run_multi_repo_cmd(&args, &args.repo_path)
 }

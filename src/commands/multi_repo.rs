@@ -4,20 +4,27 @@
 use crate::domain::git::repository::{RepoInfo, RepoWalker};
 use crate::domain::runner::pool;
 use crate::error::Result;
-use crate::model::plan::ExecutionResult;
-use crate::utils::output;
+use crate::model::plan::{ExecutionPlan, ExecutionResult};
+use crate::utils::{output, report};
 use std::path::Path;
 
 /// 面向「每个仓库跑一遍」的子命令（sync / doctor / status 等）
 pub(crate) trait MultiRepo {
     /// 单个仓库的上下文
     type Context;
-    /// 单个仓库的执行计划
-    type Plan;
+
+    /// 仅根据参数描述工作范围，在任何仓库查询开始前显示。
+    fn action(&self) -> String;
+    fn is_preview(&self) -> bool {
+        false
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<Self::Context>;
-    fn plan(&self, ctx: &Self::Context, repo_path: &Path) -> Result<Self::Plan>;
-    fn execute(&self, plan: &Self::Plan) -> Result<ExecutionResult>;
+    fn plan(&self, ctx: &Self::Context, repo_path: &Path) -> Result<ExecutionPlan>;
+    /// 仓库序号随计划显式传递，不受线程调度和完成顺序影响。
+    fn execute(&self, plan: &ExecutionPlan, repo: output::TaskNumber) -> Result<ExecutionResult> {
+        crate::engine::plan::run_plan_with_deadline(plan, None, Some(repo))
+    }
 }
 
 /// 所有多仓库命令共用的路径与搜索深度参数
@@ -30,19 +37,15 @@ pub struct RepoPathArgs {
         help = "搜索层数，起始目录算第 1 层，遇到仓库就停止下探"
     )]
     pub max_depth: usize,
+    #[arg(
+        short,
+        long,
+        default_value_t = 1,
+        help = "并行处理的仓库数，1 为串行，0 按 CPU 线程数选择"
+    )]
+    pub jobs: usize,
     #[arg(default_value = ".", help = "仓库或父目录，. 会先向上查找仓库根目录")]
     pub path: String,
-}
-
-fn init_repo_walker(args: &RepoPathArgs) -> Result<Option<RepoWalker>> {
-    let search_path = resolve_walker_path(&args.path)?;
-    let walker = RepoWalker::new(&search_path, args.max_depth)?;
-    // 一个仓库都没找到不算错误（目录本来就可能不是仓库根目录），提示后按成功返回
-    if walker.is_empty() {
-        output::not_found("未找到 Git 仓库");
-        return Ok(None);
-    }
-    Ok(Some(walker))
 }
 
 fn resolve_walker_path(path: &str) -> Result<std::path::PathBuf> {
@@ -55,9 +58,9 @@ fn resolve_walker_path(path: &str) -> Result<std::path::PathBuf> {
     }
 }
 
-/// 串行执行（jobs = 1）
+/// 按仓库参数决定并发度。
 pub fn run_multi_repo_cmd(cmd: &(impl MultiRepo + Sync), repo_path: &RepoPathArgs) -> Result<()> {
-    run_multi_repo_cmd_with_jobs(cmd, repo_path, 1)
+    run_multi_repo_cmd_with_jobs(cmd, repo_path, repo_path.jobs)
 }
 
 /// 按 `jobs` 决定并发度执行；`jobs = 0` 表示按 CPU 核数自动决定
@@ -66,53 +69,96 @@ pub fn run_multi_repo_cmd_with_jobs(
     repo_path: &RepoPathArgs,
     jobs: usize,
 ) -> Result<()> {
-    let Some(walker) = init_repo_walker(repo_path)? else {
+    let root = resolve_walker_path(&repo_path.path)?;
+    let walker = RepoWalker::new(&root, repo_path.max_depth)?;
+    if walker.is_empty() {
+        output::not_found("未找到 Git 仓库");
         return Ok(());
-    };
-    run_multi_repo(cmd, &walker, jobs)
-}
-
-fn run_multi_repo<C: MultiRepo + Sync>(cmd: &C, walker: &RepoWalker, jobs: usize) -> Result<()> {
-    // resolve_jobs 会把 jobs 收敛到 [1, 仓库数]，0 表示按 CPU 核数取，单仓库自然退化成串行
+    }
     let jobs = pool::resolve_jobs(jobs, walker.total());
+    print_overview(cmd, &root, walker.repositories(), jobs);
     if jobs <= 1 {
-        run_serial(cmd, walker.repositories());
+        run_serial(cmd, &root, walker.repositories());
     } else {
-        // 并行分支内部已汇总打印结果，不返回 Err
-        pool::run_parallel(cmd, walker.repositories(), jobs);
+        pool::run_parallel(cmd, &root, walker.repositories(), jobs);
     }
     Ok(())
 }
 
-fn run_serial<C: MultiRepo>(cmd: &C, repos: &[RepoInfo]) {
+// 直接复用本次扫描的顺序，保证并发任务即使乱序完成，也能按编号查回仓库。
+fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: usize) {
+    let total = repos.len();
+    let mut title = cmd.action();
+    if let [repo] = repos {
+        let name = repo
+            .path
+            .file_name()
+            .unwrap_or(repo.path.as_os_str())
+            .to_string_lossy();
+        output::heading(&format!("{title} / {name}"), cmd.is_preview());
+        return;
+    }
+    title.push_str(&format!(" / {total} 个仓库"));
+    if jobs > 1 {
+        title.push_str(&format!(" / 并发 {jobs}"));
+    }
+    output::heading(&title, cmd.is_preview());
+    output::message(&output::clean_line(&crate::utils::path::format_path(root)));
+    for (index, repo) in repos.iter().enumerate() {
+        output::repo_entry(index + 1, total, root, &repo.path);
+    }
+}
+
+fn run_serial<C: MultiRepo>(cmd: &C, root: &Path, repos: &[RepoInfo]) {
     let total = repos.len();
     for (index, repo_info) in repos.iter().enumerate() {
         let repo_path = &repo_info.path;
-        output::repo_header(index + 1, total, repo_path);
-
-        match cmd.collect(repo_path) {
-            Ok(ctx) => match cmd.plan(&ctx, repo_path) {
-                Ok(plan) => {
-                    if let Err(e) = cmd.execute(&plan) {
-                        output::error_chain(&e);
-                    }
-                }
-                Err(e) => output::error_chain(&e),
-            },
-            // collect 失败说明这个仓库不满足处理前提，跳过它继续跑下一个
-            Err(e) => {
-                output::warning(&format!("跳过 {}: {}", repo_path.display(), e));
-                continue;
-            }
-        }
+        let number = output::TaskNumber {
+            index: index + 1,
+            total,
+        };
+        report::collect([process_repo(cmd, number, root, repo_path)]);
     }
+}
+
+/// 串行和并行共享采集、执行和归档逻辑，确保错误在最终报告中只列一次。
+pub(crate) fn process_repo(
+    cmd: &impl MultiRepo,
+    number: output::TaskNumber,
+    root: &Path,
+    path: &Path,
+) -> report::Entry {
+    let relative = path
+        .strip_prefix(root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    let name = if number.total == 1 {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        crate::utils::path::format_path(relative)
+    };
+    if number.total > 1 {
+        output::heading(&format!("{} | {name}", number.aligned()), cmd.is_preview());
+    }
+    let outcome = cmd
+        .collect(path)
+        .and_then(|ctx| cmd.plan(&ctx, path))
+        .and_then(|plan| cmd.execute(&plan, number));
+    if let Err(err) = outcome {
+        report::issue("仓库处理失败", &err.to_string());
+    }
+    report::take_repo(number.index, name, cmd.is_preview())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::runner::pool::SyncProgress;
-    use crate::model::plan::{DisplayMessage, ExecutionPlan};
+    use crate::model::plan::DisplayMessage;
     use std::fs;
     use std::path::PathBuf;
 
@@ -120,7 +166,10 @@ mod tests {
 
     impl MultiRepo for FakeSync {
         type Context = PathBuf;
-        type Plan = ExecutionPlan;
+
+        fn action(&self) -> String {
+            "测试同步".into()
+        }
 
         fn collect(&self, repo_path: &Path) -> Result<PathBuf> {
             Ok(repo_path.to_path_buf())
@@ -133,12 +182,6 @@ mod tests {
                 value: ctx.display().to_string(),
             });
             Ok(plan)
-        }
-
-        fn execute(&self, _plan: &ExecutionPlan) -> Result<ExecutionResult> {
-            let mut result = ExecutionResult::new();
-            result.add_executed();
-            Ok(result)
         }
     }
 
@@ -154,6 +197,7 @@ mod tests {
     fn repo_path_args(path: &Path) -> RepoPathArgs {
         RepoPathArgs {
             max_depth: 3,
+            jobs: 1,
             path: path.to_string_lossy().into_owned(),
         }
     }
@@ -215,26 +259,6 @@ mod tests {
         total.merge(other);
         assert_eq!(total.executed_count(), 3);
         assert!(total.is_success());
-    }
-
-    #[test]
-    fn test_failure_reason_strips_repo_prefix() {
-        let mut result = ExecutionResult::new();
-        result.add_error(crate::model::plan::OperationError::new(
-            "[/data/repo] git pull origin main",
-        ));
-        assert_eq!(pool::failure_reason(&result), "git pull origin main");
-    }
-
-    #[test]
-    fn test_failure_reason_without_errors() {
-        assert_eq!(pool::failure_reason(&ExecutionResult::new()), "执行失败");
-    }
-
-    #[test]
-    fn test_first_line_picks_first_non_empty() {
-        assert_eq!(pool::first_line("\n  boom \nnext"), "boom");
-        assert_eq!(pool::first_line("solo"), "solo");
     }
 
     #[test]

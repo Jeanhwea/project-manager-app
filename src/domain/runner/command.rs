@@ -1,6 +1,6 @@
 //! `ExecutionContext` 的落地实现：按 OutputMode 分派到捕获或流式执行，并提供超时强杀。
 
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,38 +56,27 @@ impl CommandRunner {
             reason: "Failed to capture stderr".into(),
         })?;
 
-        let sink = crate::utils::output::current_sink();
-        let stdout_sink = sink.clone();
-        let stderr_sink = sink.clone();
-
-        // stdout/stderr 各起一个线程持续抽走，否则管道缓冲区写满会让子进程阻塞
-        let stdout_thread = thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            // 读到无效 UTF-8 或管道关闭即停止转发
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                crate::utils::output::emit_line(stdout_sink.as_ref(), &line);
-            }
-        });
-
-        let stderr_thread = thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                crate::utils::output::emit_line(stderr_sink.as_ref(), &line);
-            }
-        });
+        // 并行排空两路管道。等退出状态明确后，失败日志只送往最终报告。
+        let stdout_thread = read_tail(stdout);
+        let stderr_thread = read_tail(stderr);
 
         let status = match context.timeout {
             Some(timeout) => wait_with_timeout(&mut child, timeout)?,
             None => child.wait().map_err(AppError::Io)?,
         };
 
-        // 显式 join：保证退出前最后几行输出已经打完，不会和汇总页交错
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
-
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        let code = status.code().unwrap_or(-1);
+        if !status.success() {
+            return Ok(CommandResult::with_output(code, stdout, stderr));
+        }
+        for line in stdout.lines().chain(stderr.lines()) {
+            crate::utils::output::child_line(line);
+        }
         Ok(CommandResult {
-            exit_code: status.code().unwrap_or(-1),
-            success: status.success(),
+            exit_code: code,
+            success: true,
             stdout: None,
             stderr: None,
         })
@@ -119,6 +108,37 @@ impl CommandRunner {
             Ok(cmd)
         }
     }
+}
+
+// 每个流只保留末尾 16 KiB，即使子进程持续输出无换行内容也不会无限占用内存。
+fn read_tail(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        const LIMIT: usize = 16 * 1024;
+        let mut buffer = [0; 4096];
+        let mut tail = Vec::with_capacity(LIMIT);
+        let mut truncated = false;
+        loop {
+            let count = match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if tail.len() + count > LIMIT {
+                truncated = true;
+                tail.drain(..tail.len() + count - LIMIT);
+            }
+            tail.extend_from_slice(&buffer[..count]);
+        }
+        let text = String::from_utf8_lossy(&tail);
+        if truncated {
+            // 丢弃被截断的半行，防止暴露失去 URL 前缀的凭据。
+            let complete = text.split_once('\n').map_or("", |(_, rest)| rest);
+            format!("[前文已截断]\n{complete}")
+        } else {
+            text.into_owned()
+        }
+    })
 }
 
 /// 轮询等待子进程，超过 `timeout` 就杀掉进程树并返回 Timeout 错误

@@ -9,10 +9,9 @@ use crate::domain::git::GitCommandRunner;
 use crate::domain::git::GitOperation;
 use crate::domain::git::collect_context;
 use crate::domain::git::list_remote_heads;
-use crate::engine::plan;
 use crate::error::Result;
 use crate::model::git::{Branch, GitContext};
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase};
+use crate::model::plan::{DisplayMessage, ExecutionPlan, Phase};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -69,7 +68,7 @@ fn list_local_tracking_refs(
     output.lines().filter_map(parse_tracking_ref_line).collect()
 }
 
-/// 解析 git branch -r 的一行输出，跳过 `origin/HEAD -> origin/master` 这类符号引用
+/// 解析 git branch -r 的一行输出，跳过 `origin/HEAD → origin/master` 这类符号引用
 fn parse_tracking_ref_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() || line.contains("->") {
@@ -104,7 +103,7 @@ fn add_remote_branch_deletion(
         });
     } else {
         phase.add_message(DisplayMessage::Skip {
-            msg: format!("  远端 {}/{} 不存在，跳过远端删除", ctx.remote_name, branch),
+            msg: format!("远端 {}/{} 不存在，跳过远端删除", ctx.remote_name, branch),
         });
     }
 }
@@ -130,7 +129,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
     if c_count > 0 {
         plan.add_footer_message(DisplayMessage::Detail {
             label: "C 类".to_string(),
-            value: format!("删除 {} 条 → {}", c_count, ctx.to_delete.join(", ")),
+            value: format!("删除 {} 条 -> {}", c_count, ctx.to_delete.join(", ")),
         });
     }
     if d_count > 0 {
@@ -141,7 +140,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
             .collect();
         plan.add_footer_message(DisplayMessage::Detail {
             label: "D 类".to_string(),
-            value: format!("清除 {} 条 → {}", d_count, names.join(", ")),
+            value: format!("清除 {} 条 -> {}", d_count, names.join(", ")),
         });
     }
     if e_count > 0 {
@@ -151,7 +150,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
             .collect();
         plan.add_footer_message(DisplayMessage::Detail {
             label: "E 类".to_string(),
-            value: format!("清除 {} 条 → {}", e_count, names.join(", ")),
+            value: format!("清除 {} 条 -> {}", e_count, names.join(", ")),
         });
     }
     if b_count > 0 {
@@ -163,7 +162,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
         plan.add_footer_message(DisplayMessage::Detail {
             label: "B 类".to_string(),
             value: format!(
-                "{} {} 条 → {}",
+                "{} {} 条 -> {}",
                 action,
                 b_count,
                 ctx.unmerged_branches.join(", ")
@@ -174,7 +173,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
         plan.add_footer_message(DisplayMessage::Detail {
             label: "A 类".to_string(),
             value: format!(
-                "跳过 {} 条 → {}",
+                "跳过 {} 条 -> {}",
                 a_count,
                 ctx.protected_branches_to_skip.join(", ")
             ),
@@ -344,7 +343,10 @@ pub(crate) struct BranchAllContext {
 
 impl MultiRepo for BranchListArgs {
     type Context = BranchListContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        "列出分支".into()
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchListContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -366,22 +368,30 @@ impl MultiRepo for BranchListArgs {
                 });
             } else {
                 plan.add_message(DisplayMessage::Skip {
-                    msg: format!("  {}", branch.name),
+                    msg: branch.name.clone(),
                 });
             }
         }
 
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchCleanArgs {
     type Context = BranchCleanContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        if self.delete_unmerged {
+            "清理分支（含未合并分支）"
+        } else {
+            "清理已合并分支和跟踪引用"
+        }
+        .into()
+    }
+
+    fn is_preview(&self) -> bool {
+        self.dry_run
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchCleanContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -621,21 +631,21 @@ impl MultiRepo for BranchCleanArgs {
         // A 类: 保护分支，显示已跳过
         for a in &ctx.protected_branches_to_skip {
             plan.add_message(DisplayMessage::Skip {
-                msg: format!("  [A 类 - 跳过] {}", a),
+                msg: format!("[A 类 - 跳过] {}", a),
             });
         }
         // 安全底线: 保护分支的跟踪引用即使远端已删除也保留
         for (rem, branch) in &ctx.protected_stale_refs {
             plan.add_message(DisplayMessage::Skip {
                 msg: format!(
-                    "  [A 类 - 跳过] {}/{} 远端已删除，保护分支跟踪引用仍保留",
+                    "[A 类 - 跳过] {}/{} 远端已删除，保护分支跟踪引用仍保留",
                     rem, branch
                 ),
             });
         }
         for name in &ctx.worktree_locked_branches {
             plan.add_message(DisplayMessage::Skip {
-                msg: format!("  [跳过] {} 已在其它 worktree 检出，无法删除", name),
+                msg: format!("[跳过] {} 已在其它 worktree 检出，无法删除", name),
             });
         }
 
@@ -650,7 +660,7 @@ impl MultiRepo for BranchCleanArgs {
                 .map(|(rem, bn)| format!("{}/{}", rem, bn))
                 .collect();
             let confirm_msg = format!(
-                "即将清理 {} 条 D 类（孤儿分支）\n  {}\n输入 y / yes 确认执行，输入其他任意内容取消: ",
+                "即将清理 {} 条 D 类（孤儿分支）\n{}\n输入 y / yes 确认执行，输入其他任意内容取消: ",
                 d_class_count,
                 d_names.join(", ")
             );
@@ -684,7 +694,7 @@ impl MultiRepo for BranchCleanArgs {
                 });
                 for b in unmerged {
                     plan.add_message(DisplayMessage::Skip {
-                        msg: format!("  [B 类 - 跳过] {}", b),
+                        msg: format!("[B 类 - 跳过] {}", b),
                     });
                 }
             }
@@ -752,7 +762,7 @@ impl MultiRepo for BranchCleanArgs {
                 orphan_phase.add_message(DisplayMessage::Detail {
                     label: "D 类".to_string(),
                     value: format!(
-                        "{}/{} → ls-remote 未返回，{}，分类为 D 类孤儿分支",
+                        "{}/{} -> ls-remote 未返回，{}，分类为 D 类孤儿分支",
                         remote, branch, local_state
                     ),
                 });
@@ -777,7 +787,7 @@ impl MultiRepo for BranchCleanArgs {
                     e_phase.add_message(DisplayMessage::Detail {
                         label: "E 类".to_string(),
                         value: format!(
-                            "{}/{} → 已合并到保护分支且本地已删除，删除远端分支及跟踪引用",
+                            "{}/{} -> 已合并到保护分支且本地已删除，删除远端分支及跟踪引用",
                             remote, branch
                         ),
                     });
@@ -789,7 +799,7 @@ impl MultiRepo for BranchCleanArgs {
                 } else {
                     e_phase.add_message(DisplayMessage::Detail {
                         label: "E 类".to_string(),
-                        value: format!("{}/{} → 远端不存在，仅删除本地跟踪引用", remote, branch),
+                        value: format!("{}/{} -> 远端不存在，仅删除本地跟踪引用", remote, branch),
                     });
                 }
                 e_phase.add(GitOperation::DeleteRemoteTrackingBranch {
@@ -804,15 +814,14 @@ impl MultiRepo for BranchCleanArgs {
         add_clean_summary(&mut plan, ctx, self.delete_unmerged);
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchSwitchArgs {
     type Context = BranchSwitchContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        format!("切换到分支 {}", self.branch)
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchSwitchContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -844,15 +853,14 @@ impl MultiRepo for BranchSwitchArgs {
         });
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchRenameArgs {
     type Context = BranchRenameContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        format!("重命名本地分支 {} -> {}", self.old_name, self.new_name)
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchRenameContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -885,15 +893,14 @@ impl MultiRepo for BranchRenameArgs {
         });
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchAllArgs {
     type Context = BranchAllContext;
-    type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        "同步其他本地分支".into()
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchAllContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -963,10 +970,6 @@ impl MultiRepo for BranchAllArgs {
         });
 
         Ok(plan)
-    }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
     }
 }
 
