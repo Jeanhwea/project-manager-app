@@ -77,7 +77,6 @@ pub fn run_multi_repo_cmd_with_jobs(
     }
     let jobs = pool::resolve_jobs(jobs, walker.total());
     print_overview(cmd, &root, walker.repositories(), jobs);
-    output::begin_process();
     if jobs <= 1 {
         run_serial(cmd, &root, walker.repositories());
     } else {
@@ -90,25 +89,21 @@ pub fn run_multi_repo_cmd_with_jobs(
 fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: usize) {
     let total = repos.len();
     let mut title = cmd.action();
-    if total > 1 {
-        title.push_str(&format!(" / {total} 个仓库"));
+    if let [repo] = repos {
+        let name = repo
+            .path
+            .file_name()
+            .unwrap_or(repo.path.as_os_str())
+            .to_string_lossy();
+        output::heading(&format!("{title} / {name}"), cmd.is_preview());
+        return;
     }
+    title.push_str(&format!(" / {total} 个仓库"));
     if jobs > 1 {
         title.push_str(&format!(" / 并发 {jobs}"));
     }
-    output::message(&format!("- {}", output::clean_line(&title)));
-    let dir = if let [repo] = repos {
-        repo.path.as_path()
-    } else {
-        root
-    };
-    output::message(&format!(
-        "- 目录 {}",
-        output::clean_line(&crate::utils::path::format_path(dir))
-    ));
-    if total == 1 {
-        return;
-    }
+    output::heading(&title, cmd.is_preview());
+    output::indented(&output::clean_line(&crate::utils::path::format_path(root)));
     for (index, repo) in repos.iter().enumerate() {
         output::repo_entry(index + 1, total, root, &repo.path);
     }
@@ -146,7 +141,9 @@ pub(crate) fn process_repo(
     } else {
         crate::utils::path::format_path(relative)
     };
-    output::task_header(number, &name);
+    if number.total > 1 {
+        output::heading(&format!("{} | {name}", number.aligned()), cmd.is_preview());
+    }
     let outcome = cmd
         .collect(path)
         .and_then(|ctx| cmd.plan(&ctx, path))

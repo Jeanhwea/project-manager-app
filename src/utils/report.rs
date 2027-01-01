@@ -1,4 +1,4 @@
-//! 命令结束时只生成一份 Markdown 报告。按仓库隔离采集，按扫描序号汇总。
+//! 命令结束时打印简短汇总和失败详情。按仓库隔离采集，按扫描序号汇总。
 
 use super::output::{self, Status};
 use crate::error::AppError;
@@ -75,22 +75,18 @@ fn clean(s: &str) -> String {
     output::clean_line(&s.replace(['\r', '\n'], " "))
 }
 
-fn bullet(status: Status, text: &str) {
-    output::message(&format!("- {}  {}", status.label(true), clean(text)));
+fn status_line(status: Status, text: &str) {
+    output::message(&format!("{}  {}", status.label(true), clean(text)));
 }
 
 fn failure(title: &str, command: &str, reason: &str, hint: Option<&str>) {
-    output::message(&format!("### {}\n", clean(title)));
-    bullet(Status::Error, command);
-    output::message("\n```text");
+    status_line(Status::Error, &format!("{title} / {command}"));
     for line in reason.lines() {
         output::child_line(line);
     }
-    output::message("```");
     if let Some(hint) = hint {
-        output::message(&format!("\n- 恢复建议  {}", clean(hint)));
+        output::indented(&format!("恢复建议  {}", clean(hint)));
     }
-    output::blank();
 }
 
 impl Entry {
@@ -110,7 +106,41 @@ impl Entry {
         self.planned == 0 && !self.skipped.is_empty() && !self.failed()
     }
 
-    fn details(&self) {
+    fn details(&self, total: usize) {
+        if total > 1 && !self.failed() {
+            let number = output::TaskNumber {
+                index: self.index,
+                total,
+            };
+            let name = format!("{} | {}", number.aligned(), self.name);
+            if self.skipped_repo() {
+                status_line(Status::Skip, &name);
+            } else if self.preview {
+                status_line(Status::Info, &format!("{name} / 预览 {} 项", self.planned));
+            } else {
+                status_line(Status::Success, &name);
+            }
+        }
+        if self.failed()
+            || self
+                .operations()
+                .any(|op| matches!(op, Outcome::Skipped(_)))
+        {
+            self.partial_success();
+        }
+        if let Some(message) = &self.result
+            && !self.failed()
+        {
+            status_line(Status::Success, message);
+        }
+        for item in self.operations() {
+            if let Outcome::Skipped(reason) = item {
+                status_line(Status::Skip, reason);
+            }
+        }
+    }
+
+    fn partial_success(&self) {
         let mut completed = Vec::new();
         for (stage, ops) in &self.stages {
             let successes: Vec<_> = ops
@@ -128,34 +158,16 @@ impl Entry {
                 completed.push(text);
             }
         }
-        if !self.name.is_empty() {
-            let (status, state) = if self.failed() {
-                (Status::Error, "有失败项".to_owned())
-            } else if self.skipped_repo() {
-                (Status::Skip, "已跳过".to_owned())
-            } else if self.preview {
-                (Status::Info, format!("预览 {} 项", self.planned))
+        if !completed.is_empty() {
+            let prefix = if self.name.is_empty() {
+                String::new()
             } else {
-                (Status::Success, "完成".to_owned())
+                format!("{} / ", self.name)
             };
-            let suffix = if completed.is_empty() {
-                state
-            } else {
-                format!("{state} / {}", completed.join("、"))
-            };
-            bullet(status, &format!("{} {} / {suffix}", self.index, self.name));
-        } else if !completed.is_empty() {
-            bullet(Status::Success, &completed.join("、"));
-        }
-        if let Some(message) = &self.result
-            && !self.failed()
-        {
-            bullet(Status::Success, message);
-        }
-        for item in self.operations() {
-            if let Outcome::Skipped(reason) = item {
-                bullet(Status::Skip, reason);
-            }
+            status_line(
+                Status::Success,
+                &format!("{prefix}{}", completed.join("、")),
+            );
         }
     }
 
@@ -226,18 +238,24 @@ pub fn finish(elapsed: Duration, error: Option<&AppError>) {
         let skip = entries.iter().filter(|r| r.skipped_repo()).count();
         let good = entries.len() - bad - skip;
         let label = if preview { "已预览" } else { "成功" };
-        let mut line = format!("仓库 {} 个 / {label} {good} / 失败 {bad}", entries.len());
+        let mut line = format!("仓库{label} {good}/{}", entries.len());
+        if bad > 0 {
+            line.push_str(&format!(" / 失败 {bad}"));
+        }
         if skip > 0 {
             line.push_str(&format!(" / 跳过 {skip}"));
         }
-        counts.push(line);
+        if entries.len() > 1 || planned == 0 || bad > 0 || skip > 0 {
+            counts.push(line);
+        }
     }
-    if preview {
+    if preview && planned > 0 {
         counts.push(format!("预览 {planned} 项"));
     } else if planned > 0 {
-        counts.push(format!(
-            "操作 {planned} 项 / 成功 {success} / 失败 {failed}"
-        ));
+        counts.push(format!("成功 {success}/{planned} 项"));
+        if failed > 0 {
+            counts.push(format!("失败 {failed}"));
+        }
         let pending = planned.saturating_sub(success + failed + skipped);
         if skipped > 0 {
             counts.push(format!("跳过 {skipped}"));
@@ -247,29 +265,23 @@ pub fn finish(elapsed: Duration, error: Option<&AppError>) {
         }
     }
     let queries = entries.iter().flat_map(|r| &r.queries);
-    let total = queries.clone().count();
-    if total > 0 {
-        let bad = queries
-            .filter(|q| matches!(q, Outcome::Failed { .. }))
-            .count();
-        counts.push(format!("远端查询成功 {}/{total}", total - bad));
+    let bad = queries
+        .clone()
+        .filter(|q| matches!(q, Outcome::Failed { .. }))
+        .count();
+    if bad > 0 {
+        counts.push(format!("远端查询失败 {bad}/{}", queries.count()));
     }
     let issues: usize = entries.iter().map(|r| r.issues.len()).sum();
     if issues > 0 {
         counts.push(format!("异常 {issues}"));
     }
     counts.push(format!("总耗时 {}", output::format_elapsed(elapsed)));
-    output::summary_header();
-    for count in counts {
-        output::message(&format!("- {count}"));
+    output::heading(&format!("汇总  {}", counts.join(" / ")), preview);
+    for entry in &entries {
+        entry.details(entries.len());
     }
     for entry in &entries {
-        entry.details();
-    }
-    if entries.iter().any(Entry::failed) {
-        output::message("\n## 失败详情\n");
-        for entry in &entries {
-            entry.failures();
-        }
+        entry.failures();
     }
 }

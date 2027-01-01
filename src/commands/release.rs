@@ -206,8 +206,7 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
         output::message(&content);
         return Ok(());
     }
-    output::message("- 创建项目发布配置");
-    output::begin_process();
+    output::heading("创建项目发布配置", false);
     crate::utils::report::plan(1, false);
     let write = crate::domain::editor::write_version(&target.to_string_lossy(), None, &content);
     let label = "写入 .pma.json".to_string();
@@ -344,7 +343,6 @@ fn build_execution_plan(args: &ReleaseArgs, ctx: &ReleaseContext) -> Result<Exec
         plan.add_phase(push);
     }
     if !args.dry_run {
-        plan.add_footer_message(DisplayMessage::Blank);
         plan.add_footer_message(DisplayMessage::Success {
             msg: if count == 0 {
                 format!("本地发布 {} / 未推送", state.new_tag)

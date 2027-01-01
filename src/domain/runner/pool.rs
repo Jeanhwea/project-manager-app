@@ -111,13 +111,11 @@ fn process_repo_buffered<C: MultiRepo>(
     progress: &SyncProgress,
 ) -> report::Entry {
     output::capture_start();
-    output::begin_worker();
     let number = output::TaskNumber {
         index: index + 1,
         total,
     };
     let entry = crate::commands::process_repo(cmd, number, root, repo_path);
-    output::finish_process();
     let lines = output::capture_finish();
     output::flush_block(&lines, || {
         Some(output::ProgressCount {

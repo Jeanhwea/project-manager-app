@@ -18,9 +18,10 @@ impl GitCommandRunner {
     /// 执行 git 命令并返回 trim 后的 stdout；`dir` 为 None 时在进程当前目录执行，
     /// 退出码非 0 时转成 [`GitError::CommandFailed`]
     pub fn run_local(&self, args: &[&str], dir: Option<&Path>) -> Result<String> {
-        let visible = crate::utils::command_line::git_query(args, dir);
-        let result = self.capture(args, dir, visible);
-        if visible {
+        crate::utils::command_line::git_query(args, dir);
+        let result = self.capture(args, dir, false);
+        // 远端查询可能失败并触发回退，汇总始终记录，独立于日志详细程度。
+        if matches!(args, ["ls-remote", ..] | ["remote", "show", _, ..]) {
             use crate::model::plan::Outcome;
             let command = crate::utils::command_line::format("git", args, dir);
             crate::utils::report::query(match &result {

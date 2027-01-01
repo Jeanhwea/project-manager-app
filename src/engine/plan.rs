@@ -13,12 +13,7 @@ use std::time::{Duration, Instant};
 
 /// 不设时间上限地执行计划
 pub fn run_plan(plan: &ExecutionPlan) -> Result<ExecutionResult> {
-    let parent = plan
-        .messages()
-        .iter()
-        .any(|msg| matches!(msg, DisplayMessage::Header { .. }))
-        .then_some(output::TaskNumber::SINGLE);
-    run_plan_with_deadline(plan, None, parent)
+    run_plan_with_deadline(plan, None, None)
 }
 
 /// 执行计划，`deadline` 到了会中止后续步骤；dry-run 计划只打印不落地
@@ -27,39 +22,24 @@ pub fn run_plan_with_deadline(
     deadline: Option<Instant>,
     parent: Option<output::TaskNumber>,
 ) -> Result<ExecutionResult> {
-    report::plan(plan.operation_count(), plan.dry_run());
     let count = plan.operation_count();
-    if count > 0 {
-        let mut title = format!("{count} 项操作");
-        if let Some(stages) = planned_stages(plan) {
-            title.push_str(&format!(" / {stages}"));
-        }
-        if output::in_plan() {
-            output::message(&format!("- {title}"));
-        } else if plan.dry_run() {
-            output::dry_run_header(&title);
-        } else {
-            output::item("计划", &title);
-        }
+    report::plan(count, plan.dry_run());
+    render_preamble(plan.messages(), count, plan.dry_run());
+    if let Some(stages) = planned_stages(plan) {
+        output::indented(&format!("{count} 项操作 / {stages}"));
     }
-    output::begin_process();
     if plan.dry_run() {
         display_plan(plan, parent);
         return Ok(ExecutionResult::new());
     }
-    render_preamble(plan.messages(), count);
     let runner = GitCommandRunner::new();
     let mut result = ExecutionResult::new();
 
     for (phase, step) in phase_sections(plan) {
-        output::phase_header(parent, step, phase.label());
+        let title = phase_title(parent, step, phase.label());
+        output::heading(&title, plan.dry_run());
 
         let proceed = run_phase(phase, &runner, &mut result, deadline);
-        let title = match (parent, step) {
-            (Some(repo), Some(n)) => format!("{}.{n} {}", repo.index, phase.label()),
-            (_, Some(n)) => format!("{n} {}", phase.label()),
-            _ => phase.label().to_owned(),
-        };
         report::phase(title, std::mem::take(&mut result.outcomes));
         if !proceed {
             return Ok(result);
@@ -76,16 +56,25 @@ pub fn run_plan_with_deadline(
     // 最终发布状态和本次操作统计一起展示。
     match plan.footer_messages().split_last() {
         Some((DisplayMessage::Success { msg }, prefix)) => {
-            render_messages(prefix);
+            render_messages(prefix, false);
             report::result(msg);
         }
-        _ => render_messages(plan.footer_messages()),
+        _ => render_messages(plan.footer_messages(), false),
     }
 
     Ok(result)
 }
 
-// 纯提示阶段没有实际操作，单阶段直接看接下来的标题即可。
+// 单项目直接从步骤号开始，多仓库保留清单编号。
+fn phase_title(parent: Option<output::TaskNumber>, step: Option<usize>, label: &str) -> String {
+    match (parent, step) {
+        (Some(repo), Some(n)) if repo.total > 1 => format!("{}.{n} {label}", repo.aligned()),
+        (_, Some(n)) => format!("{n} {label}"),
+        _ => label.to_owned(),
+    }
+}
+
+// 纯提示阶段不计入计划。
 fn planned_stages(plan: &ExecutionPlan) -> Option<String> {
     let stages: Vec<_> = plan
         .phases()
@@ -141,7 +130,7 @@ fn run_phase(
                     return false;
                 }
             }
-            Step::Msg(msg) => render_message(msg),
+            Step::Msg(msg) => render_message(msg, false),
         }
     }
     true
@@ -297,10 +286,9 @@ fn display_plan(plan: &ExecutionPlan, parent: Option<output::TaskNumber>) {
         return;
     }
 
-    render_preamble(plan.messages(), plan.operation_count());
-
     for (phase, step) in phase_sections(plan) {
-        output::phase_header(parent, step, phase.label());
+        let title = phase_title(parent, step, phase.label());
+        output::heading(&title, plan.dry_run());
         for step in phase.steps() {
             match step {
                 Step::Op(op) => display_operation(op, true),
@@ -321,36 +309,35 @@ fn display_plan(plan: &ExecutionPlan, parent: Option<output::TaskNumber>) {
                         );
                     }
                 }
-                Step::Msg(msg) => render_message(msg),
+                Step::Msg(msg) => render_message(msg, true),
             }
         }
     }
 
-    render_messages(plan.footer_messages());
+    render_messages(plan.footer_messages(), true);
 }
 
 // 带实际操作的计划只能在执行完成后宣告结果，预览和失败路径均不提前打印成功。
-fn render_preamble(messages: &[DisplayMessage], count: usize) {
+fn render_preamble(messages: &[DisplayMessage], count: usize, preview: bool) {
     for msg in messages {
         if count > 0 && matches!(msg, DisplayMessage::Success { .. }) {
             continue;
         }
-        render_message(msg);
+        render_message(msg, preview);
     }
 }
 
-pub fn render_messages(messages: &[DisplayMessage]) {
+fn render_messages(messages: &[DisplayMessage], preview: bool) {
     for msg in messages {
-        render_message(msg);
+        render_message(msg, preview);
     }
 }
 
-pub fn render_message(msg: &DisplayMessage) {
+fn render_message(msg: &DisplayMessage, preview: bool) {
     match msg {
-        DisplayMessage::Header { title } => {
-            output::task_header(output::TaskNumber::SINGLE, title)
+        DisplayMessage::Header { title } | DisplayMessage::Section { title } => {
+            output::heading(title, preview)
         }
-        DisplayMessage::Section { title } => output::section(title),
         DisplayMessage::Item { label, value } => output::item(label, value),
         DisplayMessage::Detail { label, value } => output::detail(label, value),
         DisplayMessage::Diff {

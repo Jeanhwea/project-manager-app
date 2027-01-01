@@ -12,7 +12,7 @@ mod model;
 mod utils;
 
 use crate::error::AppError;
-use crate::utils::{output, report};
+use crate::utils::report;
 use clap::{CommandFactory, FromArgMatches};
 use std::error::Error;
 use std::io::{IsTerminal, Write};
@@ -28,12 +28,8 @@ fn main() -> ExitCode {
     let cli = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let start = cli.show_report().then(std::time::Instant::now);
     if start.is_some() {
-        // 只显示 clap 解析后的命令名，避免将私密参数写进报告。
-        let mut name = String::from("pma");
         let mut args = &matches;
-        while let Some((sub, nested)) = args.subcommand() {
-            name.push(' ');
-            name.push_str(sub);
+        while let Some((_, nested)) = args.subcommand() {
             args = nested;
         }
         let preview = args
@@ -42,12 +38,10 @@ fn main() -> ExitCode {
             .flatten()
             .copied()
             .unwrap_or(false);
-        output::start_document(&name, preview);
         report::plan(0, preview);
     }
     let result = cli::dispatch(cli);
     if let Some(start) = start {
-        output::finish_process();
         report::finish(start.elapsed(), result.as_ref().err());
     }
     match result {

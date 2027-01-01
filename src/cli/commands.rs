@@ -36,7 +36,7 @@ pub struct Cli {
         short = 'v',
         long,
         global = true,
-        help = "同时在 stderr 显示本地 Git 查询命令"
+        help = "在 stderr 显示本地和远端 Git 查询命令"
     )]
     pub verbose: bool,
     #[command(subcommand)]
