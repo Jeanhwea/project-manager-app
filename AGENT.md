@@ -1,6 +1,6 @@
 # 注意事项
 
-- `pma agent` 和 `pma guide` 共用编译时内嵌的[操作手册](docs/agent-guide.md)。在源码目录运行 `cargo run --quiet -- agent` 可查看当前内容。
+- `pma guide` 显示编译时内嵌的[操作手册](docs/agent-guide.md)。在源码目录运行 `cargo run --quiet -- guide` 可查看当前内容。
 - 终端输出约定见 [S02 终端日志与并发执行](docs/spec/S02.终端日志与并发执行.md)。修改日志时同步核对手册示例和 `tests/terminal.rs`。
 - 注意：文件使用 UTF8 编码，在 Windows 下不要使用 GBK 编码，不要添加 BOM 文件头
 - 这是一个使用 cargo 管理的 rust 命令行项目

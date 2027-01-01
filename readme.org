@@ -42,7 +42,7 @@
 
 #+BEGIN_SRC bash
   pma --help              # 浏览命令和简写
-  pma guide               # 阅读操作手册，也可用 pma agent
+  pma guide               # 阅读离线操作手册
   pma status .            # 查看当前分支、工作区、远端和最新标签
   pma branch list .       # 查看本地分支
   pma help branch clean   # 查看多级命令的用法，等同于 pma branch clean --help

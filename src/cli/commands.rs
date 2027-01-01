@@ -47,7 +47,7 @@ pub struct Cli {
 #[derive(clap::Subcommand)]
 pub enum Commands {
     /// 输出 Agent 快速上手手册（Markdown）
-    #[command(visible_alias = "agent", after_long_help = GUIDE)]
+    #[command(after_long_help = GUIDE)]
     Guide,
 
     /// 查看当前分支、工作区状态、远端和最新标签
@@ -136,15 +136,13 @@ mod tests {
     use clap::{CommandFactory, error::ErrorKind};
 
     #[test]
-    fn guide_and_alias_print_the_bundled_markdown() {
-        for name in ["guide", "agent"] {
-            let cli = Cli::try_parse_from(["pma", name]).unwrap();
-            output::capture_start();
-            let result = dispatch(cli);
-            let lines = output::capture_finish();
-            result.unwrap();
-            assert_eq!(lines.join("\n"), GUIDE.trim_end());
-        }
+    fn guide_prints_the_bundled_markdown() {
+        let cli = Cli::try_parse_from(["pma", "guide"]).unwrap();
+        output::capture_start();
+        let result = dispatch(cli);
+        let lines = output::capture_finish();
+        result.unwrap();
+        assert_eq!(lines.join("\n"), GUIDE.trim_end());
     }
 
     #[test]

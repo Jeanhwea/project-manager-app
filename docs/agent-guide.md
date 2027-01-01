@@ -1,6 +1,6 @@
 # pma 快速上手（Agent）
 
-`pma` 管理一个或多个 Git 仓库。用 `pma --help` 查看全部命令，用 `pma agent` 或 `pma guide` 离线查看本手册。
+`pma` 管理一个或多个 Git 仓库。用 `pma --help` 查看全部命令，用 `pma guide` 离线查看本手册。
 
 ## 先看本地状态
 
