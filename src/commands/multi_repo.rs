@@ -89,7 +89,10 @@ pub fn run_multi_repo_cmd_with_jobs(
 // 直接复用本次扫描的顺序，保证并发任务即使乱序完成，也能按编号查回仓库。
 fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: usize) {
     let total = repos.len();
-    let mut title = format!("{} / {total} 个仓库", cmd.action());
+    let mut title = cmd.action();
+    if total > 1 {
+        title.push_str(&format!(" / {total} 个仓库"));
+    }
     if jobs > 1 {
         title.push_str(&format!(" / 并发 {jobs}"));
     }

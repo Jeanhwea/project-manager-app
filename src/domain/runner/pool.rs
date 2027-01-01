@@ -115,7 +115,7 @@ pub(crate) fn run_parallel<C: MultiRepo + Sync>(
     let outcomes = outcomes
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    print_summary(outcomes, total, started.elapsed());
+    print_summary(outcomes, total, started.elapsed(), cmd.is_preview());
 }
 
 /// 处理单个仓库：先把该仓库的输出缓冲下来，收尾时整块 flush，
@@ -203,7 +203,12 @@ pub(crate) fn first_line(text: &str) -> String {
 }
 
 /// 打印汇总页：成功数、操作总数、耗时，以及失败/跳过的明细清单
-fn print_summary(outcomes: Vec<RepoOutcome>, total: usize, elapsed: std::time::Duration) {
+fn print_summary(
+    outcomes: Vec<RepoOutcome>,
+    total: usize,
+    elapsed: std::time::Duration,
+    preview: bool,
+) {
     let mut merged = ExecutionResult::new();
     let mut succeeded = 0usize;
     let mut failures: Vec<(PathBuf, String)> = Vec::new();
@@ -223,10 +228,16 @@ fn print_summary(outcomes: Vec<RepoOutcome>, total: usize, elapsed: std::time::D
         }
     }
 
-    output::section("执行汇总");
-    output::item("仓库", &format!("{}/{}", succeeded, total));
-    output::item("操作", &merged.executed_count().to_string());
-    output::item("耗时", &crate::utils::format_duration(elapsed.as_secs()));
+    let label = if preview { "预览汇总" } else { "汇总" };
+    let mut summary = format!("{label} / 仓库 {succeeded}/{total}");
+    if merged.executed_count() > 0 {
+        summary.push_str(&format!(" / {} 项操作", merged.executed_count()));
+    }
+    if merged.warning_count() > 0 {
+        summary.push_str(&format!(" / 警告 {}", merged.warning_count()));
+    }
+    let duration = crate::utils::format_duration(elapsed.as_secs());
+    output::info(&format!("{summary} / {duration}"));
 
     if !failures.is_empty() {
         output::item("失败", &format!("{} 个", failures.len()));

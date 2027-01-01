@@ -309,19 +309,20 @@ impl MultiRepo for SyncArgs {
             .map(|timeout| std::time::Instant::now() + timeout);
         let result = plan::run_plan_with_deadline(plan, deadline, Some(repo))?;
 
-        let skipped = count_skipped_pulls(plan);
-        if plan.dry_run() {
-            output::info(&format!(
-                "同步预览 / 跳过 {} 条拉取 (远端无对应分支)",
-                skipped
-            ));
-        } else {
-            output::info(&format!(
-                "同步汇总 / 完成 {} 条操作 / 跳过 {} 条拉取 (远端无对应分支) / 失败降级 {} 条",
-                result.executed_count(),
-                skipped,
-                result.warning_count()
-            ));
+        // 预览已列出计划，空计划已有跳过原因。
+        if !plan.dry_run() && plan.operation_count() > 0 {
+            let mut summary = format!("完成 {} 项操作", result.executed_count());
+            let skipped = count_skipped_pulls(plan);
+            if skipped > 0 {
+                summary.push_str(&format!(" / 跳过拉取 {skipped}"));
+            }
+            if result.warning_count() > 0 {
+                summary.push_str(&format!(" / 警告 {}", result.warning_count()));
+            }
+            if !result.is_success() {
+                summary.push_str(&format!(" / 失败 {}", result.errors().len()));
+            }
+            output::info(&summary);
         }
 
         Ok(result)

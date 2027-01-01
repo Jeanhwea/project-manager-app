@@ -174,11 +174,14 @@ pub struct ProgressCount {
     pub in_flight: usize,
 }
 
-/// 渲染单行进度；总数可能小于已完成数（如任务被提前剪枝），所以剩余量用 saturating_sub
+/// 按总仓库数对齐进度，完成后省略进行中计数。
 pub fn format_progress(done: usize, total: usize, in_flight: usize) -> String {
     let width = total.to_string().len();
-    let left = total.saturating_sub(done);
-    format!("进度 {done:>width$}/{total} / 进行中 {in_flight:>width$} / 剩余 {left:>width$}")
+    let mut text = format!("进度 {done:>width$}/{total}");
+    if in_flight > 0 {
+        text.push_str(&format!(" / 进行中 {in_flight:>width$}"));
+    }
+    text
 }
 
 /// 把若干行已攒下的输出连同可选的进度行一次性写出（持短暂的输出锁）
@@ -432,8 +435,8 @@ mod tests {
 
     #[test]
     fn test_format_progress() {
-        assert_eq!(format_progress(3, 6, 1), "进度 3/6 / 进行中 1 / 剩余 3");
-        assert_eq!(format_progress(6, 6, 0), "进度 6/6 / 进行中 0 / 剩余 0");
+        assert_eq!(format_progress(3, 6, 1), "进度 3/6 / 进行中 1");
+        assert_eq!(format_progress(6, 6, 0), "进度 6/6");
     }
 
     #[test]
@@ -468,7 +471,7 @@ mod tests {
             }
             assert_eq!(
                 format_progress(1, total, 1).chars().count(),
-                format_progress(total, total, 0).chars().count()
+                format_progress(total - 1, total, 1).chars().count()
             );
         }
     }

@@ -102,7 +102,7 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
 
     let log = run(root, PMA, &["s", "-a", "--dry-run"]);
     let lines: Vec<_> = log.lines().collect();
-    assert_eq!(lines[0], "# 1 同步全部分支与标签 / 1 个仓库 / 仅预览");
+    assert_eq!(lines[0], "# 1 同步全部分支与标签 / 仅预览");
     assert!(
         lines[1].starts_with("  ")
             && Path::new(lines[1].trim()).ends_with(root.file_name().unwrap()),
@@ -110,6 +110,10 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
     );
     assert_eq!(lines[2], "==> git ls-remote --heads origin", "{log}");
     assert_eq!(log.matches("ls-remote").count(), 1);
+    assert!(
+        !log.contains("同步预览") && !log.contains("跳过 0"),
+        "{log}"
+    );
     assert!(!log.contains("# 1/1 ") && !log.contains("同步其他分支"));
     assert!(
         log.contains("## 1.1 拉取当前分支") && log.contains("## 1.2 拉取标签"),
@@ -152,6 +156,11 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
             assert!(log.find("# 1 ").unwrap() < last);
             assert!(log.find("# 2 ").unwrap() < last);
             assert!(first < last, "{log}");
+            assert!(log.contains("INFO  汇总 / 仓库 2/2 / "), "{log}");
+            assert!(
+                !log.contains("进行中 0") && !log.contains("0 项操作"),
+                "{log}"
+            );
         }
     }
 }
