@@ -99,8 +99,8 @@ fn static_version(
         source,
     })?;
     // 自动探测跳过继承、引用和动态版本，语法错误仍须报告，避免只发布一部分文件。
-    let location = match editor.parse(&content) {
-        Ok(location) => location,
+    let (content, location) = match editor.parse_for_edit(&content) {
+        Ok(parsed) => parsed,
         Err(EditorError::VersionNotFound(_)) => return Ok(None),
         Err(source) => {
             return Err(EditorError::ConfigFile {

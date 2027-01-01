@@ -3,6 +3,7 @@
 use super::position::dotted_number;
 use super::{EditorError, FileEditor, Result, VersionLocation};
 use serde::Deserialize;
+use std::borrow::Cow;
 
 #[derive(Deserialize)]
 struct VersionField<'a> {
@@ -57,4 +58,34 @@ impl FileEditor for PackageJsonEditor {
     fn parse(&self, content: &str) -> Result<VersionLocation> {
         json_version(content, self.name())
     }
+
+    fn parse_for_edit<'a>(&self, content: &'a str) -> Result<(Cow<'a, str>, VersionLocation)> {
+        match self.parse(content) {
+            Ok(location) => Ok((Cow::Borrowed(content), location)),
+            Err(err @ EditorError::VersionNotFound(_)) => {
+                let initialized = init_creator_version(content).ok_or(err)?;
+                let location = self.parse(&initialized)?;
+                Ok((Cow::Owned(initialized), location))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+// Creator 的 version 属于编辑器。仅在项目清单完全缺少顶层 version 时补齐游戏版本。
+fn init_creator_version(content: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(content).ok()?;
+    if doc.get("version").is_some() || doc.get("uuid")?.as_str()?.trim().is_empty() {
+        return None;
+    }
+    semver::Version::parse(doc.pointer("/creator/version")?.as_str()?).ok()?;
+
+    // 在首个键前插入，复用原来的换行和缩进，其他字段不重新序列化。
+    let start = content.find('{')? + 1;
+    let first = content[start..].trim_start();
+    let indent = &content[start..content.len() - first.len()];
+    let space = if indent.is_empty() { "" } else { " " };
+    let mut initialized = content.to_owned();
+    initialized.insert_str(start, &format!(r#"{indent}"version":{space}"0.0.0","#));
+    Some(initialized)
 }

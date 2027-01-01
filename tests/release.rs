@@ -28,6 +28,46 @@ fn repository(files: &[(&str, &str)]) -> TempDir {
 }
 
 #[test]
+fn cocos_creator_initializes_and_bumps_only_the_game_version() {
+    let package = r#"{
+  "name": "tap-tap-car-ts",
+  "uuid": "710c9a29-2ad5-49da-af36-572ab8dc2c5a",
+  "creator": {
+    "version": "3.8.8"
+  }
+}
+"#;
+    let temp = repository(&[
+        ("package.json", package),
+        (
+            "settings/v2/packages/project.json",
+            r#"{"__version__":"1.0.6"}"#,
+        ),
+        ("extensions/tool/package.json", r#"{"version":"9.0.0"}"#),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["re", "--init", "--dry-run"]);
+    let config: serde_json::Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(config["files"], serde_json::json!(["package.json"]));
+    let preview = run(root, PMA, &["re", "minor", "--dry-run"]);
+    assert!(preview.contains(r#"+  "version": "0.1.0","#), "{preview}");
+    assert!(!preview.contains("3.8.8"));
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+
+    run(root, PMA, &["re", "minor", "--skip-push"]);
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.0");
+    assert_eq!(git(root, &["diff", "--name-only", "HEAD~"]), "package.json");
+    assert!(!root.join("version.txt").exists());
+    git(root, &["commit", "--allow-empty", "-m", "next"]);
+    run(root, PMA, &["re", "patch", "--skip-push"]);
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.1");
+    assert_eq!(
+        fs::read_to_string(root.join("package.json")).unwrap(),
+        package.replacen("{\n", "{\n  \"version\": \"0.1.1\",\n", 1)
+    );
+}
+
+#[test]
 fn apps_discovery_and_release_use_the_same_static_manifests() {
     let cargo = "[package]\nname = 'demo'\nversion = '0.1.5'\n[dependencies]\nlib = '0.1.5'\n";
     let package = r#"{"version":"0.1.5","dependencies":{"lib":"0.1.5"}}"#;

@@ -33,7 +33,8 @@ use std::path::PathBuf;
 
 根项目没有静态版本时，自动查找 Git 仓库中的子项目清单。
 子项目版本不一致时，请用 .pma.json 或文件参数指定发布范围。
-自动识别 Cocos、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
+自动识别 Cocos2d-x、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
+Cocos Creator 首次发布可补齐 package.json 顶层 version，保留 creator.version。
 构建号随版本递增，变量和模板由原构建系统处理。")]
 pub struct ReleaseArgs {
     #[arg(
@@ -313,8 +314,34 @@ fn compute_line_diff(file_path: &str, original: &str, edited: &str) -> Option<Di
     let old_lines: Vec<&str> = original.lines().collect();
     let new_lines: Vec<&str> = edited.lines().collect();
 
-    // 按下标逐行比对（不是真正的 diff 算法）：版本号改一行时足够直观，
-    // 一旦发生增删行，后面的行会整体错位、表现为变更行偏多；仅供预览，不参与改写
+    // 首次补齐版本字段可能新增一行，去掉相同的首尾，避免后续行全部错位。
+    if old_lines.len() != new_lines.len() {
+        let prefix = old_lines
+            .iter()
+            .zip(&new_lines)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old = &old_lines[prefix..];
+        let new = &new_lines[prefix..];
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_count = old.len() - suffix;
+        let new_count = new.len() - suffix;
+        return Some(DisplayMessage::Diff {
+            file: file_path.to_string(),
+            old_start: prefix + usize::from(old_count != 0),
+            new_start: prefix + usize::from(new_count != 0),
+            old_lines: old[..old_count].iter().map(|s| s.to_string()).collect(),
+            new_lines: new[..new_count].iter().map(|s| s.to_string()).collect(),
+            old_count,
+            new_count,
+        });
+    }
+
     let changed_lines: Vec<(String, String)> = old_lines
         .iter()
         .zip(new_lines.iter())

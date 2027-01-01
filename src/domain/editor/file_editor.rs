@@ -2,6 +2,7 @@
 
 use super::error::{EditorError, Result};
 use super::position::{Change, VersionLocation};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
@@ -14,7 +15,12 @@ pub trait FileEditor: Send + Sync {
     /// 定位静态版本和对应的构建号。
     fn parse(&self, content: &str) -> Result<VersionLocation>;
 
-    /// 自动探测只关心是否有版本号可读。
+    /// 探测和改写共用同一份输入，允许首次发布时在内存中补齐版本字段。
+    fn parse_for_edit<'a>(&self, content: &'a str) -> Result<(Cow<'a, str>, VersionLocation)> {
+        Ok((Cow::Borrowed(content), self.parse(content)?))
+    }
+
+    /// 只读取文件中的实际版本，不使用首次发布的初始值。
     fn find_version(&self, content: &str) -> Option<Range<usize>> {
         self.parse(content).ok()?.project_version()
     }
@@ -70,9 +76,10 @@ pub trait FileEditor: Send + Sync {
         } else {
             new_version
         };
-        let changes = self.parse(content)?.plan(content, version)?;
-        let edited = Change::apply(content, &changes);
-        self.parse(&edited)?.verify(content, &edited, &changes)?;
+        let (content, location) = self.parse_for_edit(content)?;
+        let changes = location.plan(&content, version)?;
+        let edited = Change::apply(&content, &changes);
+        self.parse(&edited)?.verify(&content, &edited, &changes)?;
         Ok(edited)
     }
 }

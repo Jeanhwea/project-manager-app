@@ -23,6 +23,31 @@ fn json_selects_the_exact_path_even_when_versions_repeat() {
 }
 
 #[test]
+fn creator_insertion_preserves_json_and_requires_a_missing_game_version() {
+    let metadata = r#""uuid":"game","creator":{"version":"3.8.8"}"#;
+    check_edit(
+        "package.json",
+        &format!("{{{metadata}}}"),
+        &format!(r#"{{"version":"10.0.0",{metadata}}}"#),
+    );
+    check_edit(
+        "package.json",
+        &format!("  {{\r\n\t{metadata}\r\n}}\r\n"),
+        &format!("  {{\r\n\t\"version\": \"10.0.0\",\r\n\t{metadata}\r\n}}\r\n"),
+    );
+    let editor = package_json::PackageJsonEditor;
+    for source in [
+        r#"{"private":true,"workspaces":["packages/*"]}"#,
+        r#"{"creator":{"version":"3.8.8"}}"#,
+        r#"{"uuid":"game","creator":{"version":"latest"}}"#,
+        r#"{"uuid":"game","creator":{"version":"3.8.8"},"version":null}"#,
+        r#"{"uuid":"game","creator":{"version":"3.8.8"},"version":"${VERSION}"}"#,
+    ] {
+        assert!(editor.edit(source, "1.0.0").is_err(), "{source}");
+    }
+}
+
+#[test]
 fn toml_does_not_touch_comments_similar_keys_or_inline_dependencies() {
     for (file, table) in [
         ("Cargo.toml", "package"),

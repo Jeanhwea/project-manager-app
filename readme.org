@@ -134,6 +134,7 @@
 | 平台或引擎 | 常见入口                                  | 版本和构建号                                           |
 |------------+-------------------------------------------+--------------------------------------------------------|
 | Cocos2d-x  | =CMakeLists.txt=                          | =project(... VERSION ...)= 和数字型 =APP_VERSION_CODE= |
+| Cocos Creator | =package.json=                         | 顶层 =version= 管理游戏版本，保留编辑器版本 =creator.version= |
 | Android    | =proj.android/app/build.gradle= 或 =app/build.gradle.kts= | =defaultConfig= 内的 =versionName= 和 =versionCode= |
 | Android    | =gradle.properties= 或 =version.properties= | =VERSION_NAME= 和 =VERSION_CODE=                     |
 | Android    | =AndroidManifest.xml=                     | 根元素的 =android:versionName= 和 =android:versionCode= |
@@ -146,6 +147,7 @@
 CMake、Apple 和 Unity 的版本字段只写三段数字，预发布后缀保留在 Git 标签中。
 没有 Git 标签时优先采用项目版本，避免旧的平台模板版本影响计算。
 
+- =tap-tap-car-ts= 的 =package.json= 有 =uuid= 和 =creator.version= 。缺少顶层 =version= 时，pma 会在首次发布时补上该字段，保留编辑器版本 =3.8.8= 。没有 Git 标签和其他版本来源时，从 =0.0.0= 起步，运行 =pma re minor --dry-run= 可预览 =0.1.0= ，运行 =pma re minor --skip-push= 可在本地提交并打标签 =v0.1.0= 。
 - =tap-tap-car= 的 APK 读取 CMake 的 =APP_VERSION_CODE= 。例如从 =0.2.1= 升到 =0.2.2= 时，构建号从 6 升到 7，独立的 Gradle 和 Apple 配置也会更新。
 - =my-tennis-balls= 只需更新根目录 =CMakeLists.txt= 。原有 CMake 脚本根据 =0.9.7= 生成构建号 9007，pma 保留 Gradle 变量和 plist 模板。
 

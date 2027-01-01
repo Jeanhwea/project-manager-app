@@ -28,6 +28,7 @@ pma release patch --dry-run             # 在 master 上预览版本更新和 Gi
 
 同步、诊断和清理在预览时也可能查询远端。远端不可达时先暂停清理。
 游戏发版时核对 CMake、Android 和 Apple 的版本及构建号。引用变量的配置由构建脚本生成。
+Cocos Creator 项目用 `package.json` 顶层 `version` 管理游戏版本。清单包含 `uuid` 和 `creator.version` 时，首次发布可自动补齐缺失的顶层版本，保留编辑器版本。
 发布时显式指定的文件优先，其次是 `.pma.json` 的 `files`，最后才是自动探测。
 多项目仓库先用 `pma release --init --dry-run` 查看候选，再用 `pma release patch --dry-run` 核对实际范围。根项目没有静态版本时，pma 才会查找各级子项目清单。子项目版本不一致时，用 `.pma.json` 或命令行选择需要一起发布的文件。
 锁文件由包管理器在所有清单更新后统一刷新。检查预览中的工作区锁文件，尤其注意本地路径依赖和 `--no-root` 的目录边界。
