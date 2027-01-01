@@ -33,7 +33,11 @@ fn plain_preview_real_commands_and_verbose_json() {
     let root = temp.path();
     let init = invoke(root, PMA, &["re", "--init", "--dry-run", "-v"]);
     assert!(init.status.success());
-    assert!(String::from_utf8_lossy(&init.stderr).contains("$ git rev-parse"));
+    assert!(
+        String::from_utf8_lossy(&init.stderr)
+            .lines()
+            .any(|line| line.starts_with("$ git rev-parse"))
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&init.stdout).unwrap()["files"],
         serde_json::json!(["my game/package.json"])
@@ -43,7 +47,11 @@ fn plain_preview_real_commands_and_verbose_json() {
         preview.starts_with("~~> 仅预览 / 4 项操作") && preview.contains("v1.2.3 -> v1.2.4"),
         "{preview}"
     );
-    assert!(preview.contains(r#"~~> git add -- "my game/package.json""#));
+    assert!(
+        preview
+            .lines()
+            .any(|line| line == r#"~~> git add -- "my game/package.json""#)
+    );
     assert!(
         !preview.contains("OK  ") && !preview.contains("diff --git") && !preview.contains('\x1b')
     );
@@ -56,12 +64,22 @@ fn plain_preview_real_commands_and_verbose_json() {
         r#"$ git commit -m "v1.2.4""#,
         "$ git tag v1.2.4",
     ] {
-        assert_eq!(actual.matches(cmd).count(), 1, "{actual}");
+        assert_eq!(
+            actual.lines().filter(|line| *line == cmd).count(),
+            1,
+            "{actual}"
+        );
     }
     let overview = actual
         .find("计划      更新版本 -> 提交与标签 / 4 项操作")
         .unwrap();
-    assert!(overview < actual.find("==> 更新版本").unwrap(), "{actual}");
+    assert!(
+        overview < actual.find("==> 1/2 更新版本").unwrap(),
+        "{actual}"
+    );
+    for log in [&preview, &actual] {
+        assert!(log.contains("==> 2/2 提交与标签"), "{log}");
+    }
     assert!(actual.contains("OK  本地发布 v1.2.4 / 未推送"), "{actual}");
     assert!(!actual.contains("git push") && !actual.contains("~~>"));
 }
@@ -86,11 +104,11 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
             && Path::new(lines[1].trim()).ends_with(root.file_name().unwrap()),
         "{log}"
     );
-    assert_eq!(lines[2], "  $ git ls-remote --heads origin", "{log}");
+    assert_eq!(lines[2], "$ git ls-remote --heads origin", "{log}");
     assert_eq!(log.matches("ls-remote").count(), 1);
     assert!(!log.contains("==> 1/1 ") && !log.contains("同步其他分支"));
     let stages = log.find("拉取当前分支 -> 拉取标签").unwrap();
-    let pull = log.find("\n  ~~> git pull origin master").unwrap();
+    let pull = log.find("\n~~> git pull origin master").unwrap();
     assert!(stages < pull, "{log}");
 }
 
@@ -140,7 +158,7 @@ fn two_digit_remote_numbers_are_global_and_serial_mode_has_no_numbers() {
     let parallel = run(root, PMA, &["re", "-j", "3", "--dry-run"]);
     assert!(parallel.contains("并发 3 / 12 个任务"), "{parallel}");
     for index in 1..=12 {
-        let prefix = format!("  {index:>2} | ~~> git push r{index:02}");
+        let prefix = format!("\n~~> {index:>2} | git push r{index:02}");
         assert!(parallel.contains(&format!("{prefix} v1.2.4")), "{parallel}");
         assert!(parallel.contains(&format!("{prefix} master")), "{parallel}");
     }
@@ -199,7 +217,7 @@ git show-ref --verify --quiet refs/tags/v1.2.4
     }
     let log = run(root, PMA, &["re", "-j", "2"]);
     for (id, name) in [(1, "alpha"), (2, "beta")] {
-        let command = format!("{id} | $ git push {name}");
+        let command = format!("\n$ {id} | git push {name}");
         let tag = log.find(&format!("{command} v1.2.4")).unwrap();
         let branch = log.find(&format!("{command} master")).unwrap();
         assert!(tag < branch);
@@ -257,7 +275,7 @@ fn lockfile_jobs_run_before_staging_and_use_their_own_directories() {
     let log = run(root, PMA, &["re", "-j", "2", "--skip-push"]);
     let stage = log.find("$ git add").unwrap();
     for (index, name) in [(1, "api"), (2, "tools")] {
-        let cmd = format!("{index} | $ (cd {name} && cargo update --package {name})");
+        let cmd = format!("\n$ {index} | (cd {name} && cargo update --package {name})");
         assert!(log.find(&cmd).is_some_and(|pos| pos < stage), "{log}");
         assert!(
             fs::read_to_string(root.join(name).join("Cargo.lock"))

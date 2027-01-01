@@ -43,11 +43,8 @@ pub fn run_plan_with_deadline(
     let runner = GitCommandRunner::new();
     let mut result = ExecutionResult::new();
 
-    for phase in plan.phases() {
-        if phase.is_empty() {
-            continue;
-        }
-        output::section(phase.label());
+    for (phase, title) in phase_sections(plan) {
+        output::section(&title);
 
         if !run_phase(phase, &runner, &mut result, deadline) {
             return Ok(result);
@@ -68,6 +65,29 @@ fn planned_stages(plan: &ExecutionPlan) -> Option<String> {
         .map(Phase::label)
         .collect();
     (stages.len() > 1).then(|| stages.join(" -> "))
+}
+
+// 正式执行和预览沿用概览的阶段顺序。保留纯提示阶段，但不占用操作阶段的编号。
+fn phase_sections(plan: &ExecutionPlan) -> impl Iterator<Item = (&Phase, String)> {
+    let total = plan
+        .phases()
+        .iter()
+        .filter(|phase| phase.operation_count() > 0)
+        .count();
+    let mut index = 0;
+    plan.phases()
+        .iter()
+        .filter(|phase| !phase.is_empty())
+        .map(move |phase| {
+            let title = if total > 1 && phase.operation_count() > 0 {
+                index += 1;
+                let number = output::TaskNumber { index, total }.fraction();
+                format!("{number} {}", phase.label())
+            } else {
+                phase.label().to_owned()
+            };
+            (phase, title)
+        })
 }
 
 /// 执行单个 Phase，返回 false 表示应停止整个计划的后续 Phase
@@ -260,11 +280,8 @@ pub fn display_plan(plan: &ExecutionPlan) {
 
     render_messages(plan.messages());
 
-    for phase in plan.phases() {
-        if phase.is_empty() {
-            continue;
-        }
-        output::section(phase.label());
+    for (phase, title) in phase_sections(plan) {
+        output::section(&title);
         for step in phase.steps() {
             match step {
                 Step::Op(op) => display_operation(op, true),

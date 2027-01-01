@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_width::UnicodeWidthStr;
 
-/// 所有明细共用一级缩进，包括标准错误上的命令跟踪。
+/// 子进程输出和说明共用一级缩进。
 pub const INDENT: &str = "  ";
 const LABEL_WIDTH: usize = 8;
 const PREVIEW: &str = "~~>";
@@ -116,6 +116,11 @@ pub struct TaskNumber {
 }
 
 impl TaskNumber {
+    /// 仓库和执行阶段共用编号格式。
+    pub fn fraction(self) -> String {
+        format!("{}/{}", self.aligned(), self.total)
+    }
+
     fn aligned(self) -> String {
         format!(
             "{:>width$}",
@@ -232,8 +237,8 @@ pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
 /// 单仓库已经在概览中显示了完整路径。
 pub fn repo_header(index: usize, total: usize, root: &Path, path: &Path) {
     if total > 1 {
-        let index = TaskNumber { index, total }.aligned();
-        section(&format!("{index}/{total} {}", repo_label(root, path)));
+        let number = TaskNumber { index, total }.fraction();
+        section(&format!("{number} {}", repo_label(root, path)));
     }
 }
 
@@ -242,12 +247,23 @@ pub fn indented(text: &str) {
     print_line(&format!("{INDENT}{text}"));
 }
 
-pub fn command(cmd: &str) {
-    indented(&format!("{} {cmd}", "$".cyan().bold()));
+// 命令标记始终在第一列。任务编号跟在标记后，与子进程输出共用编号宽度。
+fn print_command(marker: colored::ColoredString, cmd: &str) {
+    let line = match task_number() {
+        Some(number) => format!("{marker} {} | {cmd}", number.aligned()),
+        None => format!("{marker} {cmd}"),
+    };
+    emit_line(current_sink().as_ref(), &line);
 }
 
+/// 回显实际执行的命令。
+pub fn command(cmd: &str) {
+    print_command("$".cyan().bold(), cmd);
+}
+
+/// 回显预览中跳过执行的命令。
 pub fn dry_command(cmd: &str) {
-    indented(&format!("{} {cmd}", PREVIEW.magenta().bold()));
+    print_command(PREVIEW.magenta().bold(), cmd);
 }
 
 pub fn success(msg: &str) {
@@ -416,8 +432,14 @@ mod tests {
             }
             let lines = capture_finish();
             assert_eq!(lines.len(), 6);
-            for line in lines {
-                assert_eq!(line.find('|'), Some(3 + width), "{line:?}");
+            for (group, index) in lines.chunks_exact(3).zip([1, total]) {
+                let id = format!("{index:>width$}");
+                assert_eq!(group[0], format!("{} {id} | git status", "$".cyan().bold()));
+                assert_eq!(group[1], format!("  {id} | output"));
+                assert_eq!(
+                    group[2],
+                    format!("{} {id} | git status", PREVIEW.magenta().bold())
+                );
             }
             assert_eq!(
                 format_progress(1, total, 1).chars().count(),
