@@ -12,6 +12,8 @@ use unicode_width::UnicodeWidthStr;
 /// 子进程输出和说明共用一级缩进。
 pub const INDENT: &str = "  ";
 const LABEL_WIDTH: usize = 8;
+/// 实际执行的命令和详细模式的查询共用同一标记。
+pub(super) const EXECUTE: &str = "==>";
 const PREVIEW: &str = "~~>";
 
 /// 在管道、CI、基础终端及显式禁色时只输出普通文本。
@@ -207,7 +209,12 @@ fn print_line(line: &str) {
             let body = part.strip_prefix(INDENT).unwrap_or(part);
             emit_line(
                 sink.as_ref(),
-                &format!("{INDENT}{} | {body}", number.aligned()),
+                &format!(
+                    "{:width$} {} | {body}",
+                    "",
+                    number.aligned(),
+                    width = EXECUTE.len()
+                ),
             );
         }
     } else {
@@ -216,7 +223,7 @@ fn print_line(line: &str) {
 }
 
 pub fn header(title: &str) {
-    print_line(&format!("{} {}", "==>".blue().bold(), title.bold()));
+    print_line(&format!("{} {}", "##".blue().bold(), title.bold()));
 }
 
 pub fn section(title: &str) {
@@ -258,7 +265,7 @@ fn print_command(marker: colored::ColoredString, cmd: &str) {
 
 /// 回显实际执行的命令。
 pub fn command(cmd: &str) {
-    print_command("$".cyan().bold(), cmd);
+    print_command(EXECUTE.cyan().bold(), cmd);
 }
 
 /// 回显预览中跳过执行的命令。
@@ -434,8 +441,11 @@ mod tests {
             assert_eq!(lines.len(), 6);
             for (group, index) in lines.chunks_exact(3).zip([1, total]) {
                 let id = format!("{index:>width$}");
-                assert_eq!(group[0], format!("{} {id} | git status", "$".cyan().bold()));
-                assert_eq!(group[1], format!("  {id} | output"));
+                assert_eq!(
+                    group[0],
+                    format!("{} {id} | git status", "==>".cyan().bold())
+                );
+                assert_eq!(group[1], format!("    {id} | output"));
                 assert_eq!(
                     group[2],
                     format!("{} {id} | git status", PREVIEW.magenta().bold())

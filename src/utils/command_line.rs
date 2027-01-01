@@ -71,7 +71,7 @@ pub fn git_query(args: &[&str], dir: Option<&Path>) {
     if matches!(args, ["ls-remote", ..] | ["remote", "show", _, ..]) {
         super::output::command(&format("git", args, dir));
     } else if VERBOSE.load(Ordering::Relaxed) {
-        eprintln!("$ {}", format("git", args, dir));
+        eprintln!("{} {}", super::output::EXECUTE, format("git", args, dir));
     }
 }
 
