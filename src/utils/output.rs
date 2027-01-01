@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_width::UnicodeWidthStr;
 
+/// 所有明细共用一级缩进，包括标准错误上的命令跟踪。
+pub const INDENT: &str = "  ";
 const LABEL_WIDTH: usize = 8;
 const PREVIEW: &str = "~~>";
 
@@ -148,7 +150,7 @@ pub fn child_line(line: &str) {
         regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]").unwrap()
     });
     let text = ANSI.replace_all(line, "");
-    print_line(&format!("      {}", super::command_line::redact(&text)));
+    indented(&super::command_line::redact(&text));
 }
 
 /// 显式指定 sink 的输出通道。
@@ -174,11 +176,6 @@ pub fn format_progress(done: usize, total: usize, in_flight: usize) -> String {
     format!("进度 {done:>width$}/{total} / 进行中 {in_flight:>width$} / 剩余 {left:>width$}")
 }
 
-pub fn parallel_start(total: usize, jobs: usize) {
-    let text = format!("并行处理 {total} 个仓库 / 并发 {jobs}");
-    header(&text);
-}
-
 /// 把若干行已攒下的输出连同可选的进度行一次性写出（持短暂的输出锁）
 pub fn flush_block(lines: &[String], progress: Option<ProgressCount>) {
     if lines.is_empty() && progress.is_none() {
@@ -200,8 +197,11 @@ fn print_line(line: &str) {
     let sink = current_sink();
     if let Some(number) = task_number() {
         for part in line.lines() {
-            let body = part.strip_prefix("    ").unwrap_or(part);
-            emit_line(sink.as_ref(), &format!("    {} | {body}", number.aligned()));
+            let body = part.strip_prefix(INDENT).unwrap_or(part);
+            emit_line(
+                sink.as_ref(),
+                &format!("{INDENT}{} | {body}", number.aligned()),
+            );
         }
     } else {
         emit_line(sink.as_ref(), line);
@@ -217,7 +217,19 @@ pub fn section(title: &str) {
     header(title);
 }
 
+/// 仓库清单和执行分组使用相同的序号与宽度。
+pub fn repo_entry(index: usize, total: usize, path: &Path) {
+    let index = TaskNumber { index, total }.aligned();
+    indented(&format!(
+        "{index} | {}",
+        crate::utils::path::format_path(path)
+    ));
+}
+
 pub fn repo_header(index: usize, total: usize, path: &Path) {
+    if total == 1 {
+        return;
+    }
     let index = TaskNumber { index, total }.aligned();
     section(&format!(
         "{index}/{total} {}",
@@ -225,12 +237,17 @@ pub fn repo_header(index: usize, total: usize, path: &Path) {
     ));
 }
 
+/// 输出一级明细，保留内容自身的空白。
+pub fn indented(text: &str) {
+    print_line(&format!("{INDENT}{text}"));
+}
+
 pub fn command(cmd: &str) {
-    print_line(&format!("    {} {cmd}", "$".cyan().bold()));
+    indented(&format!("{} {cmd}", "$".cyan().bold()));
 }
 
 pub fn dry_command(cmd: &str) {
-    print_line(&format!("    {} {cmd}", PREVIEW.magenta().bold()));
+    indented(&format!("{} {cmd}", PREVIEW.magenta().bold()));
 }
 
 pub fn success(msg: &str) {
@@ -268,12 +285,12 @@ pub fn skip(msg: &str) {
 }
 
 pub fn item(label: &str, value: &str) {
-    print_line(&format!("    {}  {}", pad_label(label).bold(), value));
+    indented(&format!("{}  {}", pad_label(label).bold(), value));
 }
 
 pub fn detail(label: &str, value: &str) {
-    print_line(&format!(
-        "    {}  {}",
+    indented(&format!(
+        "{}  {}",
         pad_label(label),
         super::command_line::redact(value)
     ));
@@ -288,11 +305,11 @@ pub fn blank() {
 }
 
 pub fn removed_line(s: &str) {
-    print_line(&format!("    {}", format!("-{s}").red()));
+    indented(&format!("-{s}").red().to_string());
 }
 
 pub fn added_line(s: &str) {
-    print_line(&format!("    {}", format!("+{s}").green()));
+    indented(&format!("+{s}").green().to_string());
 }
 
 pub fn dry_run_header(msg: &str) {
@@ -402,7 +419,7 @@ mod tests {
             let lines = capture_finish();
             assert_eq!(lines.len(), 6);
             for line in lines {
-                assert_eq!(line.find('|'), Some(5 + width), "{line:?}");
+                assert_eq!(line.find('|'), Some(3 + width), "{line:?}");
             }
             assert_eq!(
                 format_progress(1, total, 1).chars().count(),
@@ -412,7 +429,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_start_prints() {
-        parallel_start(6, 4);
+    fn child_output_and_repo_entries_use_one_indent() {
+        capture_start();
+        child_line("Already up to date.");
+        child_line("  original padding");
+        repo_entry(1, 12, Path::new("api"));
+        repo_entry(12, 12, Path::new("tools"));
+        assert_eq!(
+            capture_finish(),
+            [
+                "  Already up to date.",
+                "    original padding",
+                "   1 | api",
+                "  12 | tools",
+            ]
+        );
     }
 }

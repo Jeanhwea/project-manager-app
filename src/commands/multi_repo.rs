@@ -15,6 +15,12 @@ pub(crate) trait MultiRepo {
     /// 单个仓库的执行计划
     type Plan;
 
+    /// 仅根据参数描述工作范围，在任何仓库查询开始前显示。
+    fn action(&self) -> String;
+    fn is_preview(&self) -> bool {
+        false
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<Self::Context>;
     fn plan(&self, ctx: &Self::Context, repo_path: &Path) -> Result<Self::Plan>;
     fn execute(&self, plan: &Self::Plan) -> Result<ExecutionResult>;
@@ -41,17 +47,6 @@ pub struct RepoPathArgs {
     pub path: String,
 }
 
-fn init_repo_walker(args: &RepoPathArgs) -> Result<Option<RepoWalker>> {
-    let search_path = resolve_walker_path(&args.path)?;
-    let walker = RepoWalker::new(&search_path, args.max_depth)?;
-    // 一个仓库都没找到不算错误（目录本来就可能不是仓库根目录），提示后按成功返回
-    if walker.is_empty() {
-        output::not_found("未找到 Git 仓库");
-        return Ok(None);
-    }
-    Ok(Some(walker))
-}
-
 fn resolve_walker_path(path: &str) -> Result<std::path::PathBuf> {
     if path == "." {
         // 默认路径下向上找仓库根：在仓库子目录里执行时也能作用于该仓库
@@ -73,15 +68,14 @@ pub fn run_multi_repo_cmd_with_jobs(
     repo_path: &RepoPathArgs,
     jobs: usize,
 ) -> Result<()> {
-    let Some(walker) = init_repo_walker(repo_path)? else {
+    let root = resolve_walker_path(&repo_path.path)?;
+    let walker = RepoWalker::new(&root, repo_path.max_depth)?;
+    if walker.is_empty() {
+        output::not_found("未找到 Git 仓库");
         return Ok(());
-    };
-    run_multi_repo(cmd, &walker, jobs)
-}
-
-fn run_multi_repo<C: MultiRepo + Sync>(cmd: &C, walker: &RepoWalker, jobs: usize) -> Result<()> {
-    // resolve_jobs 会把 jobs 收敛到 [1, 仓库数]，0 表示按 CPU 核数取，单仓库自然退化成串行
+    }
     let jobs = pool::resolve_jobs(jobs, walker.total());
+    print_overview(cmd, &root, walker.repositories(), jobs);
     if jobs <= 1 {
         run_serial(cmd, walker.repositories());
     } else {
@@ -89,6 +83,29 @@ fn run_multi_repo<C: MultiRepo + Sync>(cmd: &C, walker: &RepoWalker, jobs: usize
         pool::run_parallel(cmd, walker.repositories(), jobs);
     }
     Ok(())
+}
+
+// 直接复用本次扫描的顺序，保证并发任务即使乱序完成，也能按编号查回仓库。
+fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: usize) {
+    let total = repos.len();
+    let mut title = format!("{} / {total} 个仓库", cmd.action());
+    if jobs > 1 {
+        title.push_str(&format!(" / 并发 {jobs}"));
+    }
+    if cmd.is_preview() {
+        output::dry_run_header(&title);
+    } else {
+        output::header(&title);
+    }
+    if let [repo] = repos {
+        output::indented(&crate::utils::path::format_path(&repo.path));
+        return;
+    }
+    output::indented(&crate::utils::path::format_path(root));
+    for (index, repo) in repos.iter().enumerate() {
+        let relative = repo.path.strip_prefix(root).unwrap_or(&repo.path);
+        output::repo_entry(index + 1, total, relative);
+    }
 }
 
 fn run_serial<C: MultiRepo>(cmd: &C, repos: &[RepoInfo]) {
@@ -128,6 +145,10 @@ mod tests {
     impl MultiRepo for FakeSync {
         type Context = PathBuf;
         type Plan = ExecutionPlan;
+
+        fn action(&self) -> String {
+            "测试同步".into()
+        }
 
         fn collect(&self, repo_path: &Path) -> Result<PathBuf> {
             Ok(repo_path.to_path_buf())

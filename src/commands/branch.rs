@@ -346,6 +346,10 @@ impl MultiRepo for BranchListArgs {
     type Context = BranchListContext;
     type Plan = ExecutionPlan;
 
+    fn action(&self) -> String {
+        "列出分支".into()
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<BranchListContext> {
         let git_ctx = collect_context(repo_path)?;
         Ok(BranchListContext { git_ctx })
@@ -382,6 +386,19 @@ impl MultiRepo for BranchListArgs {
 impl MultiRepo for BranchCleanArgs {
     type Context = BranchCleanContext;
     type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        if self.delete_unmerged {
+            "清理分支（含未合并分支）"
+        } else {
+            "清理已合并分支和跟踪引用"
+        }
+        .into()
+    }
+
+    fn is_preview(&self) -> bool {
+        self.dry_run
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchCleanContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -814,6 +831,10 @@ impl MultiRepo for BranchSwitchArgs {
     type Context = BranchSwitchContext;
     type Plan = ExecutionPlan;
 
+    fn action(&self) -> String {
+        format!("切换到分支 {}", self.branch)
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<BranchSwitchContext> {
         let git_ctx = collect_context(repo_path)?;
         let exists = git_ctx
@@ -853,6 +874,10 @@ impl MultiRepo for BranchSwitchArgs {
 impl MultiRepo for BranchRenameArgs {
     type Context = BranchRenameContext;
     type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        format!("重命名本地分支 {} -> {}", self.old_name, self.new_name)
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchRenameContext> {
         let git_ctx = collect_context(repo_path)?;
@@ -894,6 +919,10 @@ impl MultiRepo for BranchRenameArgs {
 impl MultiRepo for BranchAllArgs {
     type Context = BranchAllContext;
     type Plan = ExecutionPlan;
+
+    fn action(&self) -> String {
+        "同步其他本地分支".into()
+    }
 
     fn collect(&self, repo_path: &Path) -> Result<BranchAllContext> {
         let git_ctx = collect_context(repo_path)?;

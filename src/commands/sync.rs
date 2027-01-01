@@ -104,6 +104,23 @@ impl MultiRepo for SyncArgs {
     type Context = SyncContext;
     type Plan = ExecutionPlan;
 
+    fn action(&self) -> String {
+        let scope = if self.all_branches {
+            "全部分支"
+        } else {
+            "当前分支"
+        };
+        let mut title = format!("同步{scope}与标签");
+        if let Some(remote) = &self.remote {
+            title.push_str(&format!(" / 远端 {remote}"));
+        }
+        title
+    }
+
+    fn is_preview(&self) -> bool {
+        self.dry_run
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<SyncContext> {
         let git_ctx = collect_context(repo_path)?;
 

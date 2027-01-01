@@ -29,6 +29,10 @@ impl MultiRepo for StatusArgs {
     type Context = StatusContext;
     type Plan = ExecutionPlan;
 
+    fn action(&self) -> String {
+        "查看状态".into()
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<StatusContext> {
         let git_ctx = collect_context(repo_path)?;
         Ok(StatusContext { git_ctx })

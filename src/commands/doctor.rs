@@ -45,6 +45,19 @@ impl MultiRepo for DoctorArgs {
     type Context = DoctorContext;
     type Plan = ExecutionPlan;
 
+    fn action(&self) -> String {
+        if self.fix {
+            "检查并修复仓库"
+        } else {
+            "检查仓库"
+        }
+        .into()
+    }
+
+    fn is_preview(&self) -> bool {
+        self.dry_run
+    }
+
     fn collect(&self, repo_path: &Path) -> Result<DoctorContext> {
         let issues = diagnose_repo(repo_path)?;
         // 修复动作需要 remote / 分支信息，只在这时才多查一次上下文。

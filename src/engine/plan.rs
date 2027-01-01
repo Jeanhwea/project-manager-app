@@ -23,13 +23,22 @@ pub fn run_plan_with_deadline(
 ) -> Result<ExecutionResult> {
     if plan.dry_run() {
         // dry-run 不产生副作用，因此直接返回空结果，deadline 也一并忽略
-        let count = plan.operation_count();
-        output::dry_run_header(&format!("仅预览 / {} 项操作", count));
+        let mut title = format!("仅预览 / {} 项操作", plan.operation_count());
+        if let Some(stages) = planned_stages(plan) {
+            title.push_str(&format!(" / {stages}"));
+        }
+        output::dry_run_header(&title);
         display_plan(plan);
         return Ok(ExecutionResult::new());
     }
 
     render_messages(plan.messages());
+    if let Some(stages) = planned_stages(plan) {
+        output::item(
+            "计划",
+            &format!("{stages} / {} 项操作", plan.operation_count()),
+        );
+    }
 
     let runner = GitCommandRunner::new();
     let mut result = ExecutionResult::new();
@@ -48,6 +57,17 @@ pub fn run_plan_with_deadline(
     render_messages(plan.footer_messages());
 
     Ok(result)
+}
+
+// 纯提示阶段没有实际操作，单阶段直接看接下来的标题即可。
+fn planned_stages(plan: &ExecutionPlan) -> Option<String> {
+    let stages: Vec<_> = plan
+        .phases()
+        .iter()
+        .filter(|phase| phase.operation_count() > 0)
+        .map(Phase::label)
+        .collect();
+    (stages.len() > 1).then(|| stages.join(" -> "))
 }
 
 /// 执行单个 Phase，返回 false 表示应停止整个计划的后续 Phase
@@ -96,7 +116,7 @@ fn display_operation(op: &Operation, dry: bool) {
             original: Some(_), ..
         }) => return,
         Operation::Edit(_) | Operation::SelfUpdate(_) => {
-            output::message(&format!("    {}", op.description()));
+            output::indented(&op.description());
             return;
         }
     };
@@ -108,7 +128,7 @@ fn display_operation(op: &Operation, dry: bool) {
 }
 
 fn parallel_header(jobs: usize, total: usize) {
-    output::message(&format!("    并发 {jobs} / {total} 个任务"));
+    output::indented(&format!("并发 {jobs} / {total} 个任务"));
 }
 
 // 任务内部串行，批次间等待所有已启动进程退出。失败不会启动下一批或依赖阶段。
@@ -293,8 +313,8 @@ pub fn render_message(msg: &DisplayMessage) {
             old_count,
             new_count,
         } => {
-            output::message(&format!(
-                "    @@ -{old_start},{old_count} +{new_start},{new_count} @@"
+            output::indented(&format!(
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
             ));
             for line in old_lines {
                 output::removed_line(line);

@@ -78,7 +78,6 @@ pub(crate) fn run_parallel<C: MultiRepo + Sync>(cmd: &C, repos: &[RepoInfo], job
     let outcomes = Mutex::new(Vec::with_capacity(total));
 
     let started = Instant::now();
-    output::parallel_start(total, jobs);
 
     // scope 保证汇总前所有 worker 都已退出，因此可以安全借用外部的 repos / cmd
     thread::scope(|scope| {
