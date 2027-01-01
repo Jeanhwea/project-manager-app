@@ -223,21 +223,32 @@ impl AddOperation for ExecutionPlan {
     }
 }
 
+/// 单步的实际结果。并发分支随 ExecutionResult 合并，阶段结束后归入报告。
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Done(String),
+    Failed {
+        command: String,
+        reason: String,
+        hint: Option<String>,
+    },
+    Skipped(String),
+}
+
 /// 计划执行后的汇总结果：成功数 + 失败明细，供调用方决定如何收尾
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
     executed: usize,
-    /// 容错模式下被降级为告警、未计入成功的步骤数
-    warnings: usize,
     errors: Vec<OperationError>,
+    pub(crate) outcomes: Vec<Outcome>,
 }
 
 impl ExecutionResult {
     pub fn new() -> Self {
         Self {
             executed: 0,
-            warnings: 0,
             errors: Vec::new(),
+            outcomes: Vec::new(),
         }
     }
 
@@ -249,10 +260,6 @@ impl ExecutionResult {
         self.executed
     }
 
-    pub fn warning_count(&self) -> usize {
-        self.warnings
-    }
-
     pub fn errors(&self) -> &[OperationError] {
         &self.errors
     }
@@ -261,18 +268,14 @@ impl ExecutionResult {
         self.executed += 1;
     }
 
-    pub fn add_warning(&mut self) {
-        self.warnings += 1;
-    }
-
     pub fn add_error(&mut self, err: OperationError) {
         self.errors.push(err);
     }
 
     pub fn merge(&mut self, other: ExecutionResult) {
         self.executed += other.executed;
-        self.warnings += other.warnings;
         self.errors.extend(other.errors);
+        self.outcomes.extend(other.outcomes);
     }
 }
 
@@ -282,31 +285,20 @@ impl Default for ExecutionResult {
     }
 }
 
-/// 单个操作的失败记录，description 是失败的那一步，recovery_hint 提示如何人工补救
+/// 单个操作的失败记录，description 是失败的那一步
 #[derive(Debug, Clone)]
 pub struct OperationError {
     description: String,
-    recovery_hint: Option<String>,
 }
 
 impl OperationError {
     pub fn new(description: impl Into<String>) -> Self {
         Self {
             description: description.into(),
-            recovery_hint: None,
         }
-    }
-
-    pub fn with_recovery_hint(mut self, hint: impl Into<String>) -> Self {
-        self.recovery_hint = Some(hint.into());
-        self
     }
 
     pub fn description(&self) -> &str {
         &self.description
-    }
-
-    pub fn recovery_hint(&self) -> Option<&str> {
-        self.recovery_hint.as_deref()
     }
 }

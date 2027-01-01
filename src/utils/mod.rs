@@ -5,6 +5,7 @@ pub mod command_line;
 pub mod output;
 pub mod path;
 pub mod process;
+pub mod report;
 
 pub use process::is_command_available;
 

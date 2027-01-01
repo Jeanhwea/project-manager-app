@@ -5,7 +5,7 @@ use crate::domain::git::repository::{RepoInfo, RepoWalker};
 use crate::domain::runner::pool;
 use crate::error::Result;
 use crate::model::plan::{ExecutionPlan, ExecutionResult};
-use crate::utils::output;
+use crate::utils::{output, report};
 use std::path::Path;
 
 /// 面向「每个仓库跑一遍」的子命令（sync / doctor / status 等）
@@ -77,10 +77,10 @@ pub fn run_multi_repo_cmd_with_jobs(
     }
     let jobs = pool::resolve_jobs(jobs, walker.total());
     print_overview(cmd, &root, walker.repositories(), jobs);
+    output::begin_process();
     if jobs <= 1 {
         run_serial(cmd, &root, walker.repositories());
     } else {
-        // 并行分支内部已汇总打印结果，不返回 Err
         pool::run_parallel(cmd, &root, walker.repositories(), jobs);
     }
     Ok(())
@@ -96,17 +96,19 @@ fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: u
     if jobs > 1 {
         title.push_str(&format!(" / 并发 {jobs}"));
     }
-    if cmd.is_preview() {
-        title.push_str(" / 仅预览");
-    }
-    let title = crate::utils::command_line::redact(&title);
-    if let [repo] = repos {
-        output::task_header(output::TaskNumber::SINGLE, &title);
-        output::indented(&crate::utils::path::format_path(&repo.path));
+    output::message(&format!("- {}", output::clean_line(&title)));
+    let dir = if let [repo] = repos {
+        repo.path.as_path()
+    } else {
+        root
+    };
+    output::message(&format!(
+        "- 目录 {}",
+        output::clean_line(&crate::utils::path::format_path(dir))
+    ));
+    if total == 1 {
         return;
     }
-    output::header(&title);
-    output::indented(&crate::utils::path::format_path(root));
     for (index, repo) in repos.iter().enumerate() {
         output::repo_entry(index + 1, total, root, &repo.path);
     }
@@ -120,24 +122,39 @@ fn run_serial<C: MultiRepo>(cmd: &C, root: &Path, repos: &[RepoInfo]) {
             index: index + 1,
             total,
         };
-        output::repo_header(number, root, repo_path);
-
-        match cmd.collect(repo_path) {
-            Ok(ctx) => match cmd.plan(&ctx, repo_path) {
-                Ok(plan) => {
-                    if let Err(e) = cmd.execute(&plan, number) {
-                        output::error_chain(&e);
-                    }
-                }
-                Err(e) => output::error_chain(&e),
-            },
-            // collect 失败说明这个仓库不满足处理前提，跳过它继续跑下一个
-            Err(e) => {
-                output::warning(&format!("跳过 {}: {}", repo_path.display(), e));
-                continue;
-            }
-        }
+        report::collect([process_repo(cmd, number, root, repo_path)]);
     }
+}
+
+/// 串行和并行共享采集、执行和归档逻辑，确保错误在最终报告中只列一次。
+pub(crate) fn process_repo(
+    cmd: &impl MultiRepo,
+    number: output::TaskNumber,
+    root: &Path,
+    path: &Path,
+) -> report::Entry {
+    let relative = path
+        .strip_prefix(root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    let name = if number.total == 1 {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        crate::utils::path::format_path(relative)
+    };
+    output::task_header(number, &name);
+    let outcome = cmd
+        .collect(path)
+        .and_then(|ctx| cmd.plan(&ctx, path))
+        .and_then(|plan| cmd.execute(&plan, number));
+    if let Err(err) = outcome {
+        report::issue("仓库处理失败", &err.to_string());
+    }
+    report::take_repo(number.index, name, cmd.is_preview())
 }
 
 #[cfg(test)]
@@ -245,26 +262,6 @@ mod tests {
         total.merge(other);
         assert_eq!(total.executed_count(), 3);
         assert!(total.is_success());
-    }
-
-    #[test]
-    fn test_failure_reason_strips_repo_prefix() {
-        let mut result = ExecutionResult::new();
-        result.add_error(crate::model::plan::OperationError::new(
-            "[/data/repo] git pull origin main",
-        ));
-        assert_eq!(pool::failure_reason(&result), "git pull origin main");
-    }
-
-    #[test]
-    fn test_failure_reason_without_errors() {
-        assert_eq!(pool::failure_reason(&ExecutionResult::new()), "执行失败");
-    }
-
-    #[test]
-    fn test_first_line_picks_first_non_empty() {
-        assert_eq!(pool::first_line("\n  boom \nnext"), "boom");
-        assert_eq!(pool::first_line("solo"), "solo");
     }
 
     #[test]

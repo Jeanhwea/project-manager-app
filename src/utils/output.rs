@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 /// 子进程输出和说明共用一级缩进。
@@ -35,7 +36,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn label(self, color: bool) -> String {
+    pub(super) fn label(self, color: bool) -> String {
         let (name, fg) = match self {
             Self::Success => ("OK", Color::Green),
             Self::Warning => ("WARN", Color::Yellow),
@@ -68,9 +69,29 @@ impl Status {
 pub type OutputSink = Arc<Mutex<Vec<String>>>;
 
 // thread_local 而非全局：并行任务的捕获互不干扰，谁开启谁生效
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Section {
+    #[default]
+    Plain,
+    Plan,
+    Process,
+    Code,
+}
+
 thread_local! {
+    static SECTION: Cell<Section> = const { Cell::new(Section::Plain) };
     static TASK: Cell<Option<TaskNumber>> = const { Cell::new(None) };
     static CAPTURE_SINK: RefCell<Option<OutputSink>> = const { RefCell::new(None) };
+}
+
+/// 耗时保留短命令的毫秒精度。
+pub fn format_elapsed(elapsed: Duration) -> String {
+    match elapsed.as_millis() {
+        0 => "不足 1 毫秒".into(),
+        ms @ 1..=999 => format!("{ms} 毫秒"),
+        1000..=59999 => format!("{:.2} 秒", elapsed.as_secs_f64()),
+        _ => super::format_duration(elapsed.as_secs()),
+    }
 }
 
 // 保证 stdout 的写入以块为单位原子输出，避免并行任务的输出交错撕裂
@@ -149,13 +170,24 @@ pub fn task_number() -> Option<TaskNumber> {
     TASK.get()
 }
 
-/// 子进程输出保持缩进，移除控制序列，避免覆盖同屏其他任务的日志。
-pub fn child_line(line: &str) {
+/// 过滤终端控制序列与敏感 URL 凭据。
+pub fn clean_line(line: &str) -> String {
     static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]").unwrap()
     });
     let text = ANSI.replace_all(line, "");
-    indented(&super::command_line::redact(&text));
+    super::command_line::redact(&text).into_owned()
+}
+
+/// 命令正常完成后输出子进程日志。
+pub fn child_line(line: &str) {
+    let line = clean_line(line);
+    // 至少四个前导空格，避免子进程输出关闭当前 Markdown 代码块。
+    if line.trim_start().starts_with("```") {
+        indented(&format!("  {line}"));
+    } else {
+        indented(&line);
+    }
 }
 
 /// 显式指定 sink 的输出通道。
@@ -198,12 +230,80 @@ pub fn flush_block(lines: &[String], progress: impl FnOnce() -> Option<ProgressC
     }
     if let Some(progress) = &progress {
         let text = format_progress(progress.done, progress.total, progress.in_flight);
-        let _ = writeln!(stdout, "{}  {text}", Status::Info.label(true));
+        let _ = writeln!(stdout, "\n- {}  {text}\n", Status::Info.label(true));
     }
     let _ = stdout.flush();
 }
 
+fn raw(line: &str) {
+    emit_line(current_sink().as_ref(), line);
+}
+
+fn heading(marker: &str, title: &str) {
+    close_code();
+    raw(&format!(
+        "{} {}",
+        marker.blue().bold(),
+        clean_line(title).bold()
+    ));
+    raw("");
+}
+
+/// 一个命令只创建一份文档，纯文本接口不进入文档模式。
+pub fn start_document(command: &str, preview: bool) {
+    SECTION.set(Section::Plan);
+    heading("#", "执行计划");
+    let mode = if preview { " / 仅预览" } else { "" };
+    raw(&format!("- 命令 `{command}`{mode}"));
+}
+
+/// 只有尚未启动查询的主线程才在第一部分补充计划。
+pub fn in_plan() -> bool {
+    SECTION.get() == Section::Plan
+}
+
+/// 在第一条实际命令之前切到执行过程。
+pub fn begin_process() {
+    if in_plan() {
+        raw("");
+        heading("#", "执行过程");
+        SECTION.set(Section::Process);
+    }
+}
+
+/// 仓库 worker 只输出自己的内容，不再创建顶层标题。
+pub fn begin_worker() {
+    SECTION.set(Section::Process);
+}
+
+fn open_code() {
+    if SECTION.get() == Section::Process {
+        raw("```text");
+        SECTION.set(Section::Code);
+    }
+}
+
+fn close_code() {
+    if SECTION.get() == Section::Code {
+        raw("```");
+        SECTION.set(Section::Process);
+    }
+}
+
+/// 提前失败也补全执行过程，确保所有代码块先于汇总闭合。
+pub fn finish_process() {
+    if in_plan() {
+        begin_process();
+        raw("- 未执行");
+    }
+    close_code();
+    SECTION.set(Section::Plain);
+}
+
 fn print_line(line: &str) {
+    if !line.is_empty() {
+        open_code();
+    }
     let sink = current_sink();
     if let Some(number) = task_number() {
         for part in line.lines() {
@@ -223,30 +323,36 @@ fn print_line(line: &str) {
     }
 }
 
-/// 打印一级标题，概览和汇总不占任务编号。
-pub fn header(title: &str) {
-    print_line(&format!("{} {}", "#".blue().bold(), title.bold()));
+/// 仅用于文档末尾的汇总。
+pub fn summary_header() {
+    raw("");
+    heading("#", "执行汇总");
 }
 
-/// 打印一级任务标题。
+/// 仓库和单项目任务统一作为二级标题。
 pub fn task_header(number: TaskNumber, title: &str) {
-    header(&format!("{} {title}", number.aligned()));
+    heading("##", &format!("{} {title}", number.aligned()));
 }
 
-/// 已有任务标题时，步骤沿用对应任务号。纯提示只显示标题。
+/// 有上级任务时按任务号和步骤号输出三级标题。
 pub fn phase_header(parent: Option<TaskNumber>, step: Option<usize>, title: &str) {
-    blank();
     let (marker, title) = match (parent, step) {
-        (Some(parent), Some(index)) => ("##", format!("{}.{index} {title}", parent.aligned())),
-        (None, Some(index)) => ("#", format!("{index} {title}")),
-        (_, None) => ("##", title.to_owned()),
+        (Some(parent), Some(index)) => ("###", format!("{}.{index} {title}", parent.aligned())),
+        (None, Some(index)) => ("##", format!("{index} {title}")),
+        (Some(_), None) => ("###", title.to_owned()),
+        _ => ("##", title.to_owned()),
     };
-    print_line(&format!("{} {}", marker.blue().bold(), title.bold()));
+    section_with_marker(marker, &title);
+}
+
+fn section_with_marker(marker: &str, title: &str) {
+    close_code();
+    raw("");
+    heading(marker, title);
 }
 
 pub fn section(title: &str) {
-    blank();
-    header(title);
+    section_with_marker("##", title);
 }
 
 fn repo_label(root: &Path, path: &Path) -> String {
@@ -256,15 +362,10 @@ fn repo_label(root: &Path, path: &Path) -> String {
 /// 仓库清单和执行分组使用相同的序号、宽度和相对路径。
 pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
     let index = TaskNumber { index, total }.aligned();
-    indented(&format!("{index} | {}", repo_label(root, path)));
-}
-
-/// 单仓库已经在概览中显示了完整路径。
-pub fn repo_header(number: TaskNumber, root: &Path, path: &Path) {
-    if number.total > 1 {
-        blank();
-        task_header(number, &repo_label(root, path));
-    }
+    raw(&format!(
+        "- {index} | {}",
+        clean_line(&repo_label(root, path))
+    ));
 }
 
 /// 输出一级明细，保留内容自身的空白。
@@ -274,6 +375,8 @@ pub fn indented(text: &str) {
 
 // 命令标记始终在第一列。任务编号跟在标记后，与子进程输出共用编号宽度。
 fn print_command(marker: colored::ColoredString, cmd: &str) {
+    begin_process();
+    open_code();
     let line = match task_number() {
         Some(number) => format!("{marker} {} | {cmd}", number.aligned()),
         None => format!("{marker} {cmd}"),
@@ -293,20 +396,6 @@ pub fn dry_command(cmd: &str) {
 
 pub fn success(msg: &str) {
     Status::Success.print(msg);
-}
-
-pub fn error(msg: &str) {
-    Status::Error.print(msg);
-}
-
-/// 把一个错误的 `source()` 链按 caused by 逐级打印
-pub fn error_chain(err: &(impl std::error::Error + ?Sized)) {
-    error(&err.to_string());
-    let mut current = err.source();
-    while let Some(cause) = current {
-        detail("caused by", &cause.to_string());
-        current = cause.source();
-    }
 }
 
 pub fn warning(msg: &str) {
@@ -434,6 +523,14 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_is_readable() {
+        assert_eq!(format_elapsed(Duration::ZERO), "不足 1 毫秒");
+        assert_eq!(format_elapsed(Duration::from_millis(37)), "37 毫秒");
+        assert_eq!(format_elapsed(Duration::from_millis(1250)), "1.25 秒");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "1 分 5 秒");
+    }
+
+    #[test]
     fn test_format_progress() {
         assert_eq!(format_progress(3, 6, 1), "进度 3/6 / 进行中 1");
         assert_eq!(format_progress(6, 6, 0), "进度 6/6");
@@ -488,8 +585,8 @@ mod tests {
             [
                 "  Already up to date.",
                 "    original padding",
-                "   1 | api",
-                "  12 | tools",
+                "-  1 | api",
+                "- 12 | tools",
             ]
         );
     }

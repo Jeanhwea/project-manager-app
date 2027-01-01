@@ -2,7 +2,6 @@
 
 use crate::error::Result;
 use crate::model::plan::ExecutionResult;
-use crate::utils::output;
 
 /// 只作用于单个目录的命令；批量场景请用 [`crate::commands::MultiRepo`]
 pub(crate) trait Command {
@@ -20,20 +19,11 @@ pub(crate) trait Command {
     /// 落地执行计划
     fn execute(&self, plan: &Self::Plan) -> Result<ExecutionResult>;
 
-    /// 默认编排：三段顺序执行，失败时打印错误链与恢复指引后仍返回 Ok
-    // 不向上传播 Err 意味着进程退出码保持成功，错误交给用户人工处理
+    /// 默认编排：三段顺序执行，操作失败详情留到命令结束时统一展示。
     fn run(&self) -> Result<()> {
         let ctx = self.collect()?;
         let plan = self.plan(&ctx)?;
-        let result = self.execute(&plan)?;
-        if !result.is_success() {
-            for err in result.errors() {
-                output::error(&format!("执行失败: {}", err.description()));
-                if let Some(hint) = err.recovery_hint() {
-                    output::detail("恢复指引", hint);
-                }
-            }
-        }
+        self.execute(&plan)?;
         Ok(())
     }
 }

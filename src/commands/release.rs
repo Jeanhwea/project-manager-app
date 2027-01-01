@@ -162,11 +162,6 @@ impl Command for ReleaseArgs {
     fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
         let result = plan::run_plan(plan)?;
         if !result.is_success() {
-            for error in result.errors() {
-                if let Some(hint) = error.recovery_hint() {
-                    output::detail("恢复指引", hint);
-                }
-            }
             return Err(AppError::ReleaseFailed {
                 operations: result
                     .errors()
@@ -211,7 +206,21 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
         output::message(&content);
         return Ok(());
     }
-    crate::domain::editor::write_version(&target.to_string_lossy(), None, &content)?;
+    output::message("- 创建项目发布配置");
+    output::begin_process();
+    crate::utils::report::plan(1, false);
+    let write = crate::domain::editor::write_version(&target.to_string_lossy(), None, &content);
+    let label = "写入 .pma.json".to_string();
+    let outcome = match &write {
+        Ok(_) => crate::model::plan::Outcome::Done(label.clone()),
+        Err(e) => crate::model::plan::Outcome::Failed {
+            command: label.clone(),
+            reason: e.to_string(),
+            hint: None,
+        },
+    };
+    crate::utils::report::phase(label, vec![outcome]);
+    write?;
 
     output::item("已创建", &target.display().to_string());
     if detected.is_empty() {

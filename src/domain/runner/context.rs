@@ -9,7 +9,7 @@ pub enum OutputMode {
     /// 收集到内存里由调用方解析
     #[default]
     Capture,
-    /// 边产出边转发到终端，事后拿不到内容
+    /// 并行读取两路输出，成功时回显，失败时留给报告
     Streaming,
 }
 
@@ -70,12 +70,38 @@ impl ExecutionContext {
 pub struct CommandResult {
     pub exit_code: i32,
     pub success: bool,
-    /// 仅 Capture 模式有值，Streaming 模式的输出已实时转发走
+    /// 捕获模式或命令失败时保存，长任务仅保留日志末尾
     pub stdout: Option<String>,
     pub stderr: Option<String>,
 }
 
 impl CommandResult {
+    /// 保留退出状态和两路输出，限制最终报告中的日志体积。
+    pub fn failure_details(&self) -> String {
+        let mut text = format!("退出码 {}", self.exit_code);
+        for (source, stream) in [("stderr", &self.stderr), ("stdout", &self.stdout)] {
+            let Some(log) = stream.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let lines: Vec<_> = log.lines().rev().take(21).collect();
+            text.push_str(&format!("\n{source}\n"));
+            if lines.len() > 20 {
+                text.push_str("[前文已截断]\n");
+            }
+            for line in lines.into_iter().take(20).rev() {
+                let clean = crate::utils::output::clean_line(line);
+                if let Some((pos, _)) = clean.char_indices().nth(1024) {
+                    text.push_str(&clean[..pos]);
+                    text.push_str("[行已截断]");
+                } else {
+                    text.push_str(&clean);
+                }
+                text.push('\n');
+            }
+        }
+        text.trim_end().to_owned()
+    }
+
     /// 按捕获到的输出构造结果；退出码为 0 视为成功
     pub fn with_output(exit_code: i32, stdout: String, stderr: String) -> Self {
         Self {

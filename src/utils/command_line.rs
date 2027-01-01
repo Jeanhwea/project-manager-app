@@ -67,12 +67,15 @@ pub fn format(program: &str, args: &[impl AsRef<str>], dir: Option<&Path>) -> St
 }
 
 /// 网络查询默认可见，本地查询仅在详细模式显示，保持 JSON stdout 纯净。
-pub fn git_query(args: &[&str], dir: Option<&Path>) {
+pub fn git_query(args: &[&str], dir: Option<&Path>) -> bool {
     if matches!(args, ["ls-remote", ..] | ["remote", "show", _, ..]) {
         super::output::command(&format("git", args, dir));
-    } else if VERBOSE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if VERBOSE.load(Ordering::Relaxed) {
         eprintln!("{} {}", super::output::EXECUTE, format("git", args, dir));
     }
+    false
 }
 
 #[cfg(test)]

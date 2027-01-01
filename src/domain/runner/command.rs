@@ -1,6 +1,6 @@
 //! `ExecutionContext` 的落地实现：按 OutputMode 分派到捕获或流式执行，并提供超时强杀。
 
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,22 +56,27 @@ impl CommandRunner {
             reason: "Failed to capture stderr".into(),
         })?;
 
-        // 两路管道同时排空，遇到非 UTF-8 字节也继续读取，保留任务编号。
-        let stdout_thread = forward(stdout);
-        let stderr_thread = forward(stderr);
+        // 并行排空两路管道。等退出状态明确后，失败日志只送往最终报告。
+        let stdout_thread = read_tail(stdout);
+        let stderr_thread = read_tail(stderr);
 
         let status = match context.timeout {
             Some(timeout) => wait_with_timeout(&mut child, timeout)?,
             None => child.wait().map_err(AppError::Io)?,
         };
 
-        // 显式 join：保证退出前最后几行输出已经打完，不会和汇总页交错
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
-
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        let code = status.code().unwrap_or(-1);
+        if !status.success() {
+            return Ok(CommandResult::with_output(code, stdout, stderr));
+        }
+        for line in stdout.lines().chain(stderr.lines()) {
+            crate::utils::output::child_line(line);
+        }
         Ok(CommandResult {
-            exit_code: status.code().unwrap_or(-1),
-            success: status.success(),
+            exit_code: code,
+            success: true,
             stdout: None,
             stderr: None,
         })
@@ -105,19 +110,34 @@ impl CommandRunner {
     }
 }
 
-fn forward(pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle<()> {
-    use crate::utils::output;
-    let sink = output::current_sink();
-    let id = output::task_number();
+// 每个流只保留末尾 16 KiB，即使子进程持续输出无换行内容也不会无限占用内存。
+fn read_tail(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
     thread::spawn(move || {
-        output::with_task(id, sink, || {
-            for bytes in BufReader::new(pipe)
-                .split(b'\n')
-                .map_while(std::result::Result::ok)
-            {
-                output::child_line(&String::from_utf8_lossy(&bytes));
+        const LIMIT: usize = 16 * 1024;
+        let mut buffer = [0; 4096];
+        let mut tail = Vec::with_capacity(LIMIT);
+        let mut truncated = false;
+        loop {
+            let count = match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if tail.len() + count > LIMIT {
+                truncated = true;
+                tail.drain(..tail.len() + count - LIMIT);
             }
-        })
+            tail.extend_from_slice(&buffer[..count]);
+        }
+        let text = String::from_utf8_lossy(&tail);
+        if truncated {
+            // 丢弃被截断的半行，防止暴露失去 URL 前缀的凭据。
+            let complete = text.split_once('\n').map_or("", |(_, rest)| rest);
+            format!("[前文已截断]\n{complete}")
+        } else {
+            text.into_owned()
+        }
     })
 }
 

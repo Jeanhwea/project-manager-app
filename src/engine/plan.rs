@@ -6,9 +6,9 @@ use crate::domain::self_update::{SelfUpdateError, download_asset, install_binary
 use crate::error::{AppError, Result};
 use crate::model::operation::{EditOperation, Operation, SelfUpdateOperation, ShellOperation};
 use crate::model::plan::{
-    DisplayMessage, ExecutionPlan, ExecutionResult, OperationError, Phase, Step,
+    DisplayMessage, ExecutionPlan, ExecutionResult, OperationError, Outcome, Phase, Step,
 };
-use crate::utils::output;
+use crate::utils::{output, report};
 use std::time::{Duration, Instant};
 
 /// 不设时间上限地执行计划
@@ -27,37 +27,60 @@ pub fn run_plan_with_deadline(
     deadline: Option<Instant>,
     parent: Option<output::TaskNumber>,
 ) -> Result<ExecutionResult> {
-    if plan.dry_run() {
-        // dry-run 不产生副作用，因此直接返回空结果，deadline 也一并忽略
-        let mut title = format!("仅预览 / {} 项操作", plan.operation_count());
+    report::plan(plan.operation_count(), plan.dry_run());
+    let count = plan.operation_count();
+    if count > 0 {
+        let mut title = format!("{count} 项操作");
         if let Some(stages) = planned_stages(plan) {
             title.push_str(&format!(" / {stages}"));
         }
-        output::dry_run_header(&title);
+        if output::in_plan() {
+            output::message(&format!("- {title}"));
+        } else if plan.dry_run() {
+            output::dry_run_header(&title);
+        } else {
+            output::item("计划", &title);
+        }
+    }
+    output::begin_process();
+    if plan.dry_run() {
         display_plan(plan, parent);
         return Ok(ExecutionResult::new());
     }
-
-    render_messages(plan.messages());
-    if let Some(stages) = planned_stages(plan) {
-        output::item(
-            "计划",
-            &format!("{stages} / {} 项操作", plan.operation_count()),
-        );
-    }
-
+    render_preamble(plan.messages(), count);
     let runner = GitCommandRunner::new();
     let mut result = ExecutionResult::new();
 
     for (phase, step) in phase_sections(plan) {
         output::phase_header(parent, step, phase.label());
 
-        if !run_phase(phase, &runner, &mut result, deadline) {
+        let proceed = run_phase(phase, &runner, &mut result, deadline);
+        let title = match (parent, step) {
+            (Some(repo), Some(n)) => format!("{}.{n} {}", repo.index, phase.label()),
+            (_, Some(n)) => format!("{n} {}", phase.label()),
+            _ => phase.label().to_owned(),
+        };
+        report::phase(title, std::mem::take(&mut result.outcomes));
+        if !proceed {
             return Ok(result);
         }
     }
 
-    render_messages(plan.footer_messages());
+    if plan.operation_count() > 0 {
+        for msg in plan.messages() {
+            if let DisplayMessage::Success { msg } = msg {
+                report::result(msg);
+            }
+        }
+    }
+    // 最终发布状态和本次操作统计一起展示。
+    match plan.footer_messages().split_last() {
+        Some((DisplayMessage::Success { msg }, prefix)) => {
+            render_messages(prefix);
+            report::result(msg);
+        }
+        _ => render_messages(plan.footer_messages()),
+    }
 
     Ok(result)
 }
@@ -70,7 +93,7 @@ fn planned_stages(plan: &ExecutionPlan) -> Option<String> {
         .filter(|phase| phase.operation_count() > 0)
         .map(Phase::label)
         .collect();
-    (stages.len() > 1).then(|| stages.join(" -> "))
+    (!stages.is_empty()).then(|| stages.join(" -> "))
 }
 
 // 正式执行和预览沿用概览的阶段顺序。保留纯提示阶段，但不占用操作阶段的编号。
@@ -100,7 +123,7 @@ fn run_phase(
             && Instant::now() >= deadline
         {
             result.add_error(OperationError::new("同步超时"));
-            output::error("执行失败: 同步超时，跳过剩余操作");
+            report::issue(phase.label(), "同步超时，跳过剩余操作");
             return false;
         }
 
@@ -109,7 +132,7 @@ fn run_phase(
                 let tolerate = phase.is_continue_on_error();
                 // 剩余时间作为该步骤的子进程超时，双保险：既不无限等待，也不越过总 deadline
                 let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                if !run_op_step(op, runner, result, tolerate, timeout) && !tolerate {
+                if !run_op_step(op, runner, result, tolerate, timeout) {
                     return false;
                 }
             }
@@ -187,8 +210,21 @@ fn run_parallel(
             }
             for worker in workers {
                 match worker.join() {
-                    Ok(outcome) => result.merge(outcome),
-                    Err(_) => result.add_error(OperationError::new("并发任务异常退出")),
+                    Ok(outcome) => {
+                        if !outcome.is_success()
+                            && outcome
+                                .outcomes
+                                .iter()
+                                .all(|item| !matches!(item, Outcome::Failed { .. }))
+                        {
+                            report::issue("并发任务", "执行超时");
+                        }
+                        result.merge(outcome);
+                    }
+                    Err(_) => {
+                        report::issue("并发任务", "工作线程异常退出");
+                        result.add_error(OperationError::new("并发任务异常退出"));
+                    }
                 }
             }
         });
@@ -210,62 +246,47 @@ fn run_op_step(
     if let Operation::Git(git_op) = op
         && let Some(reason) = git_op.should_skip()
     {
-        output::skip(&reason);
-        result.add_executed();
+        result.outcomes.push(Outcome::Skipped(reason));
         return true;
     }
 
     display_operation(op, false);
+    let label = match op {
+        Operation::Git(git) => git.command_line(),
+        Operation::Shell(ShellOperation::Run {
+            program, args, dir, ..
+        }) => crate::utils::command_line::format(program, args, dir.as_deref()),
+        _ => op.description(),
+    };
     match execute_operation(op, runner, timeout) {
         Ok(()) => {
             result.add_executed();
+            result.outcomes.push(Outcome::Done(label));
             true
         }
         Err(e) => {
-            if tolerate {
-                output::warning(&format!("执行失败，已跳过: {}", first_line(&e.to_string())));
-                // 容错模式下不计入 executed，也不记 error，后续阶段不受影响；单独累计供汇总展示
-                result.add_warning();
-                return false;
-            }
-            let hint = recovery_hint(op, result.executed_count());
-            let description = if is_timeout(&e) {
-                format!("{} (超时)", op.description())
-            } else {
-                op.description()
+            let may_continue = tolerate
+                || matches!(
+                    op,
+                    Operation::Shell(ShellOperation::Run { optional: true, .. })
+                );
+            let hint = match op {
+                Operation::Git(git) if !may_continue => {
+                    git.recovery_hint(result.executed_count())
+                }
+                _ => None,
             };
-            let error = OperationError::new(description).with_recovery_hint(hint);
-            result.add_error(error);
-            output::error(&format!("执行失败: {}", e));
-            false
+            result.outcomes.push(Outcome::Failed {
+                command: label,
+                reason: e.to_string(),
+                hint,
+            });
+            if !may_continue {
+                result.add_error(OperationError::new(op.description()));
+            }
+            may_continue
         }
     }
-}
-
-fn is_timeout(err: &AppError) -> bool {
-    matches!(
-        err,
-        AppError::Git(crate::domain::git::GitError::Timeout { .. })
-    )
-}
-
-// 错误信息常带多行 git 输出，回显时压缩成第一行非空内容
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or(text)
-        .to_string()
-}
-
-/// 失败后给出人工补救提示；git 操作有专属文案，其余退化为"已完成 N 步"
-fn recovery_hint(failed_op: &Operation, executed_count: usize) -> String {
-    if let Operation::Git(git_op) = failed_op
-        && let Some(text) = git_op.recovery_hint(executed_count)
-    {
-        return text;
-    }
-    format!("{} 个操作已完成", executed_count)
 }
 
 /// 只打印计划不做任何改动，用于 dry-run；计划为空时提示"无操作"
@@ -276,7 +297,7 @@ fn display_plan(plan: &ExecutionPlan, parent: Option<output::TaskNumber>) {
         return;
     }
 
-    render_messages(plan.messages());
+    render_preamble(plan.messages(), plan.operation_count());
 
     for (phase, step) in phase_sections(plan) {
         output::phase_header(parent, step, phase.label());
@@ -306,6 +327,16 @@ fn display_plan(plan: &ExecutionPlan, parent: Option<output::TaskNumber>) {
     }
 
     render_messages(plan.footer_messages());
+}
+
+// 带实际操作的计划只能在执行完成后宣告结果，预览和失败路径均不提前打印成功。
+fn render_preamble(messages: &[DisplayMessage], count: usize) {
+    for msg in messages {
+        if count > 0 && matches!(msg, DisplayMessage::Success { .. }) {
+            continue;
+        }
+        render_message(msg);
+    }
 }
 
 pub fn render_messages(messages: &[DisplayMessage]) {
@@ -342,7 +373,10 @@ pub fn render_message(msg: &DisplayMessage) {
         }
         DisplayMessage::Success { msg } => output::success(msg),
         DisplayMessage::Warning { msg } => output::warning(msg),
-        DisplayMessage::Skip { msg } => output::skip(msg),
+        DisplayMessage::Skip { msg } => {
+            output::skip(msg);
+            report::skip(msg);
+        }
         DisplayMessage::Blank => output::blank(),
     }
 }
@@ -361,15 +395,11 @@ fn execute_operation(
     }
 }
 
-// optional 的命令无论退出码如何都不算失败，只降级为告警
+// 将真实错误交给上层，统一决定是否继续执行并归档失败详情。
 fn execute_shell(op: &ShellOperation, timeout: Option<Duration>) -> Result<()> {
     match op {
         ShellOperation::Run {
-            program,
-            args,
-            dir,
-            optional,
-            ..
+            program, args, dir, ..
         } => {
             use crate::domain::runner::{CommandRunner, ExecutionContext, OutputMode};
 
@@ -382,30 +412,10 @@ fn execute_shell(op: &ShellOperation, timeout: Option<Duration>) -> Result<()> {
                 ctx = ctx.working_dir(dir);
             }
 
-            let runner = CommandRunner;
-            let result = match runner.execute(&ctx) {
-                Ok(r) => r,
-                Err(e) => {
-                    if *optional {
-                        output::warning(&format!("无法执行 {}: {}", program, e));
-                        return Ok(());
-                    }
-                    return Err(AppError::InvalidInput {
-                        reason: format!("无法执行 {}: {}", program, e),
-                    });
-                }
-            };
-
+            let result = CommandRunner.execute(&ctx)?;
             if !result.success {
-                if *optional {
-                    output::warning(&format!(
-                        "{} 执行失败 (exit code {})、已跳过继续执行",
-                        program, result.exit_code
-                    ));
-                    return Ok(());
-                }
                 return Err(AppError::InvalidInput {
-                    reason: format!("{} 执行失败 (exit code {})", program, result.exit_code),
+                    reason: result.failure_details(),
                 });
             }
         }

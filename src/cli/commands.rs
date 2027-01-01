@@ -106,6 +106,23 @@ pub enum Commands {
     },
 }
 
+impl Cli {
+    /// 纯文档、版本和供脚本读取的输出不附加执行报告。
+    pub fn show_report(&self) -> bool {
+        match &self.command {
+            Commands::Guide
+            | Commands::SelfManage {
+                command: SelfManageArgs::Version,
+            }
+            | Commands::Config {
+                command: ConfigArgs::Path,
+            } => false,
+            Commands::Release(args) => !(args.init && args.dry_run),
+            _ => true,
+        }
+    }
+}
+
 /// 把解析后的子命令路由到对应实现，命令内部的失败统一以 `AppError` 上抛
 pub fn dispatch(cli: Cli) -> Result<()> {
     crate::utils::command_line::set_verbose(cli.verbose);

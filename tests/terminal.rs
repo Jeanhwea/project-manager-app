@@ -27,6 +27,38 @@ fn fixture() -> tempfile::TempDir {
     temp
 }
 
+fn sections(log: &str) -> (&str, &str, &str) {
+    assert!(log.starts_with("# 执行计划\n"), "{log}");
+    let headings: Vec<_> = log.lines().filter(|l| l.starts_with("# ")).collect();
+    assert_eq!(
+        headings,
+        ["# 执行计划", "# 执行过程", "# 执行汇总"],
+        "{log}"
+    );
+    let (plan, rest) = log.split_once("# 执行过程\n").unwrap();
+    let (process, summary) = rest.split_once("# 执行汇总\n").unwrap();
+    assert_eq!(log.matches("总耗时").count(), 1, "{log}");
+    assert!(summary.contains("总耗时"), "{summary}");
+    let mut code = false;
+    for line in process.lines() {
+        match line {
+            "```text" => {
+                assert!(!code);
+                code = true;
+            }
+            "```" => {
+                assert!(code);
+                code = false;
+            }
+            _ if line.starts_with("==>") || line.starts_with("~~>") => assert!(code, "{process}"),
+            _ if line.starts_with("##") => assert!(!code, "{process}"),
+            _ => {}
+        }
+    }
+    assert!(!code);
+    (plan, process, summary)
+}
+
 #[test]
 fn plain_preview_real_commands_and_verbose_json() {
     let temp = fixture();
@@ -44,7 +76,9 @@ fn plain_preview_real_commands_and_verbose_json() {
     );
     let preview = run(root, PMA, &["re", "--dry-run"]);
     assert!(
-        preview.starts_with("~~> 仅预览 / 4 项操作") && preview.contains("v1.2.3 -> v1.2.4"),
+        sections(&preview).0.contains("仅预览")
+            && preview.contains("4 项操作")
+            && preview.contains("v1.2.3 -> v1.2.4"),
         "{preview}"
     );
     assert!(
@@ -73,17 +107,21 @@ fn plain_preview_real_commands_and_verbose_json() {
             "{actual}"
         );
     }
-    let overview = actual
-        .find("计划      更新版本 -> 提交与标签 / 4 项操作")
-        .unwrap();
+    let overview = actual.find("4 项操作 / 更新版本 -> 提交与标签").unwrap();
     assert!(
-        overview < actual.find("## 1.1 更新版本").unwrap(),
+        overview < actual.find("### 1.1 更新版本").unwrap(),
         "{actual}"
     );
     for log in [&preview, &actual] {
-        assert!(log.contains("# 1 发布 "), "{log}");
-        assert!(log.contains("## 1.2 提交与标签"), "{log}");
+        assert!(log.contains("## 1 发布 "), "{log}");
+        assert!(log.contains("### 1.2 提交与标签"), "{log}");
     }
+    assert!(preview.contains("预览 4 项"));
+    assert!(!preview.contains("成功 4"));
+    let report = sections(&actual).2;
+    assert!(report.contains("操作 4 项 / 成功 4 / 失败 0"), "{report}");
+    assert!(report.contains("1.1 更新版本 1 项") && report.contains("1.2 提交与标签 3 项"));
+    assert_eq!(actual.matches("总耗时").count(), 1);
     assert!(actual.contains("OK  本地发布 v1.2.4 / 未推送"), "{actual}");
     assert!(!actual.contains("git push") && !actual.contains("~~>"));
 }
@@ -101,14 +139,14 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
     git(root, &["push", "-u", "origin", "master"]);
 
     let log = run(root, PMA, &["s", "-a", "--dry-run"]);
-    let lines: Vec<_> = log.lines().collect();
-    assert_eq!(lines[0], "# 1 同步全部分支与标签 / 仅预览");
+    let (plan, process, summary) = sections(&log);
     assert!(
-        lines[1].starts_with("  ")
-            && Path::new(lines[1].trim()).ends_with(root.file_name().unwrap()),
+        plan.contains("同步全部分支与标签") && plan.contains("仅预览"),
         "{log}"
     );
-    assert_eq!(lines[2], "==> git ls-remote --heads origin", "{log}");
+    assert!(plan.contains(root.file_name().unwrap().to_str().unwrap()));
+    assert!(process.contains("==> git ls-remote --heads origin"));
+    assert!(summary.contains("远端查询成功 1/1"));
     assert_eq!(log.matches("ls-remote").count(), 1);
     assert!(
         !log.contains("同步预览") && !log.contains("跳过 0"),
@@ -116,7 +154,7 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
     );
     assert!(!log.contains("# 1/1 ") && !log.contains("同步其他分支"));
     assert!(
-        log.contains("## 1.1 拉取当前分支") && log.contains("## 1.2 拉取标签"),
+        log.contains("### 1.1 拉取当前分支") && log.contains("### 1.2 拉取标签"),
         "{log}"
     );
     let stages = log.find("拉取当前分支 -> 拉取标签").unwrap();
@@ -133,30 +171,37 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
     }
     for (jobs, suffix) in [("1", ""), ("4", " / 并发 2")] {
         let log = run(root, PMA, &["status", "-j", jobs, "."]);
-        let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines[0], format!("# 查看状态 / 2 个仓库{suffix}"));
+        let (plan, process, report) = sections(&log);
+        assert!(plan.contains(&format!("查看状态 / 2 个仓库{suffix}")));
         let mut names = Vec::new();
         for index in 1..=2 {
-            let name = lines[index + 1]
-                .strip_prefix(&format!("  {index} | "))
+            let name = plan
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("- {index} | ")))
                 .unwrap();
             names.push(name);
             assert!(
-                lines[4..]
-                    .iter()
-                    .any(|line| *line == format!("# {index} {name}")),
+                process
+                    .lines()
+                    .any(|line| line == format!("## {index} {name}")),
                 "{log}"
             );
         }
+        assert!(report.contains("仓库 2 个 / 成功 2 / 失败 0"), "{log}");
+        assert!(
+            report.find("OK  1 ").unwrap() < report.find("OK  2 ").unwrap(),
+            "{report}"
+        );
+        assert_eq!(log.matches("总耗时").count(), 1);
         names.sort();
         assert_eq!(names, ["api", "my tools"]);
         if jobs != "1" {
             let first = log.find("INFO  进度 1/2").unwrap();
             let last = log.find("INFO  进度 2/2").unwrap();
-            assert!(log.find("# 1 ").unwrap() < last);
-            assert!(log.find("# 2 ").unwrap() < last);
+            assert!(log.find("## 1 ").unwrap() < last);
+            assert!(log.find("## 2 ").unwrap() < last);
             assert!(first < last, "{log}");
-            assert!(log.contains("INFO  汇总 / 仓库 2/2 / "), "{log}");
+
             assert!(
                 !log.contains("进行中 0") && !log.contains("0 项操作"),
                 "{log}"
@@ -179,17 +224,17 @@ fn branch_steps_use_their_repository_number_in_both_modes() {
         for index in 1..=2 {
             let entry = log
                 .lines()
-                .find_map(|line| line.strip_prefix(&format!("  {index} | ")))
+                .find_map(|line| line.strip_prefix(&format!("- {index} | ")))
                 .unwrap();
-            let title = format!("# {index} {entry}");
+            let title = format!("## {index} {entry}");
             let block = log
                 .split_once(&title)
                 .unwrap()
                 .1
-                .split("\n# ")
+                .split("\n## ")
                 .next()
                 .unwrap();
-            assert!(block.contains(&format!("## {index}.1 ")), "{log}");
+            assert!(block.contains(&format!("### {index}.1 ")), "{log}");
             assert!(block.contains(&format!("git checkout {target}")), "{log}");
         }
     }
@@ -222,7 +267,22 @@ fn failed_tag_push_stops_its_branch_and_suppresses_success() {
     let result = invoke(root, PMA, &["re"]);
     let log = String::from_utf8(result.stdout).unwrap();
     assert!(!result.status.success(), "{log}");
-    assert!(log.contains("==> git push broken v1.2.4"));
+    let (_, execution, report) = sections(&log);
+    assert!(execution.contains("==> git push broken v1.2.4"));
+    assert!(
+        !execution.contains("fatal:") && !execution.contains("退出码"),
+        "{execution}"
+    );
+    assert!(
+        report.contains("操作 6 项 / 成功 4 / 失败 1") && report.contains("未执行 1"),
+        "{report}"
+    );
+    assert!(report.contains("## 失败详情") && report.contains("git push broken v1.2.4"));
+    assert!(
+        report.contains("退出码") && report.contains("stderr") && report.contains("missing.git"),
+        "{report}"
+    );
+    assert_eq!(log.matches("总耗时").count(), 1);
     assert!(!log.contains("git push broken master") && !log.contains("OK  已发布"));
     assert!(String::from_utf8_lossy(&result.stderr).contains("ERROR  "));
     assert_eq!(git(root, &["tag", "--points-at", "HEAD"]).trim(), "v1.2.4");
@@ -331,4 +391,100 @@ fn lockfile_jobs_run_before_staging_and_use_their_own_directories() {
         );
     }
     assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn mixed_remote_results_are_reported_once_and_partial_success_is_named() {
+    let temp = fixture();
+    let root = temp.path();
+    let good = tempfile::tempdir().unwrap();
+    git(root, &["init", "--bare", good.path().to_str().unwrap()]);
+    git(
+        root,
+        &["remote", "add", "alpha", good.path().to_str().unwrap()],
+    );
+    git(root, &["remote", "add", "beta", "missing.git"]);
+    let out = invoke(root, PMA, &["re", "-j", "2"]);
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (_, process, summary) = sections(&text);
+    assert!(process.contains("==> 2 | git push beta v1.2.4"));
+    assert!(!process.contains("missing.git"));
+    assert!(summary.contains("操作 8 项 / 成功 6 / 失败 1"), "{summary}");
+    assert!(summary.contains("未执行 1"));
+    assert!(summary.contains("git push alpha master"));
+    assert!(summary.contains("git push beta v1.2.4"));
+    assert!(summary.contains("退出码") && summary.contains("missing.git"));
+    assert_eq!(summary.matches("## 失败详情").count(), 1);
+}
+
+#[test]
+fn remote_query_failure_and_skip_do_not_become_successful_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["broken", "offline"] {
+        git(root, &["init", "-b", "master", name]);
+        git(root, &["-C", name, "commit", "--allow-empty", "-m", "init"]);
+    }
+    git(
+        root,
+        &["-C", "broken", "remote", "add", "origin", "missing.git"],
+    );
+    for jobs in ["1", "2"] {
+        let text = run(root, PMA, &["s", "-j", jobs, "--dry-run", "."]);
+        let (_, process, summary) = sections(&text);
+        assert!(process.contains("ls-remote") && !process.contains("missing.git"));
+        assert!(summary.contains("失败 1 / 跳过 1"), "{summary}");
+        assert!(summary.contains("远端查询成功 0/1"));
+        assert!(summary.contains("missing.git") && summary.contains("退出码"));
+        assert!(!summary.contains("OK  "));
+    }
+}
+
+#[test]
+fn plain_data_stays_plain_and_preflight_failure_has_three_sections() {
+    let temp = fixture();
+    let root = temp.path();
+    for args in [
+        &["guide"][..],
+        &["config", "path"],
+        &["self", "version"],
+        &["--version"],
+        &["--help"],
+    ] {
+        let text = run(root, PMA, args);
+        assert!(
+            !text.is_empty() && !text.starts_with("# 执行计划"),
+            "{text}"
+        );
+    }
+    let out = invoke(root, PMA, &["re", "patch", "missing.toml", "--dry-run"]);
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (plan, process, summary) = sections(&text);
+    assert!(plan.contains("仅预览"));
+    assert!(process.contains("未执行"));
+    assert!(summary.contains("## 失败详情") && summary.contains("missing.toml"));
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_hook_keeps_both_streams_redacted_and_markdown_balanced() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture();
+    let root = temp.path();
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho 'out-message'\necho '```' >&2\necho 'https://private:secret@host.invalid/err-message' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = invoke(root, PMA, &["re", "--skip-push"]);
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (_, process, summary) = sections(&text);
+    assert!(!process.contains("out-message") && !process.contains("err-message"));
+    assert!(
+        summary.contains("out-message") && summary.contains("err-message"),
+        "{summary}"
+    );
+    assert!(!text.contains("secret"));
+    assert_eq!(text.lines().filter(|l| l.starts_with("```")).count() % 2, 0);
 }

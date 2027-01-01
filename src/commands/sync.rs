@@ -17,7 +17,7 @@ use crate::domain::git::resolve_remote_name;
 use crate::engine::plan;
 use crate::error::{AppError, Result};
 use crate::model::git::{GitContext, Remote};
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase, Step};
+use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase};
 use crate::utils::output;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -156,10 +156,7 @@ impl MultiRepo for SyncArgs {
                 Some(heads) => {
                     live_remote_branches.insert(name.clone(), heads);
                 }
-                None => output::warning(&format!(
-                    "无法查询远端 {} 的分支列表，回退到本地跟踪引用",
-                    name
-                )),
+                None => output::warning(&format!("远端 {} 改用本地跟踪引用", name)),
             }
         }
 
@@ -307,25 +304,7 @@ impl MultiRepo for SyncArgs {
         let deadline = self
             .timeout_duration()
             .map(|timeout| std::time::Instant::now() + timeout);
-        let result = plan::run_plan_with_deadline(plan, deadline, Some(repo))?;
-
-        // 预览已列出计划，空计划已有跳过原因。
-        if !plan.dry_run() && plan.operation_count() > 0 {
-            let mut summary = format!("完成 {} 项操作", result.executed_count());
-            let skipped = count_skipped_pulls(plan);
-            if skipped > 0 {
-                summary.push_str(&format!(" / 跳过拉取 {skipped}"));
-            }
-            if result.warning_count() > 0 {
-                summary.push_str(&format!(" / 警告 {}", result.warning_count()));
-            }
-            if !result.is_success() {
-                summary.push_str(&format!(" / 失败 {}", result.errors().len()));
-            }
-            output::info(&summary);
-        }
-
-        Ok(result)
+        plan::run_plan_with_deadline(plan, deadline, Some(repo))
     }
 }
 
@@ -424,7 +403,9 @@ fn skip_pull_message(ctx: &SyncContext, remote: &str, branch: &str) -> String {
 }
 
 /// 统计计划里因"远端无对应分支"而跳过的拉取条数，不含"跳过推送"等其它跳过
+#[cfg(test)]
 fn count_skipped_pulls(plan: &ExecutionPlan) -> usize {
+    use crate::model::plan::Step;
     plan.phases()
         .iter()
         .flat_map(|phase| phase.steps())
@@ -446,6 +427,7 @@ fn skip_plan(msg: &str) -> Result<ExecutionPlan> {
 mod tests {
     use super::*;
     use crate::model::git::Branch;
+    use crate::model::plan::Step;
     use std::time::Duration;
 
     fn sync_args(timeout: u64) -> SyncArgs {
