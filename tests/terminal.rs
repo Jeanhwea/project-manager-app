@@ -77,11 +77,12 @@ fn plain_preview_real_commands_and_verbose_json() {
         .find("计划      更新版本 -> 提交与标签 / 4 项操作")
         .unwrap();
     assert!(
-        overview < actual.find("## 1/2 更新版本").unwrap(),
+        overview < actual.find("## 1.1 更新版本").unwrap(),
         "{actual}"
     );
     for log in [&preview, &actual] {
-        assert!(log.contains("## 2/2 提交与标签"), "{log}");
+        assert!(log.contains("# 1 发布 "), "{log}");
+        assert!(log.contains("## 1.2 提交与标签"), "{log}");
     }
     assert!(actual.contains("OK  本地发布 v1.2.4 / 未推送"), "{actual}");
     assert!(!actual.contains("git push") && !actual.contains("~~>"));
@@ -101,7 +102,7 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
 
     let log = run(root, PMA, &["s", "-a", "--dry-run"]);
     let lines: Vec<_> = log.lines().collect();
-    assert_eq!(lines[0], "~~> 同步全部分支与标签 / 1 个仓库");
+    assert_eq!(lines[0], "# 1 同步全部分支与标签 / 1 个仓库 / 仅预览");
     assert!(
         lines[1].starts_with("  ")
             && Path::new(lines[1].trim()).ends_with(root.file_name().unwrap()),
@@ -109,7 +110,11 @@ fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
     );
     assert_eq!(lines[2], "==> git ls-remote --heads origin", "{log}");
     assert_eq!(log.matches("ls-remote").count(), 1);
-    assert!(!log.contains("## 1/1 ") && !log.contains("同步其他分支"));
+    assert!(!log.contains("# 1/1 ") && !log.contains("同步其他分支"));
+    assert!(
+        log.contains("## 1.1 拉取当前分支") && log.contains("## 1.2 拉取标签"),
+        "{log}"
+    );
     let stages = log.find("拉取当前分支 -> 拉取标签").unwrap();
     let pull = log.find("\n~~> git pull origin master").unwrap();
     assert!(stages < pull, "{log}");
@@ -125,7 +130,7 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
     for (jobs, suffix) in [("1", ""), ("4", " / 并发 2")] {
         let log = run(root, PMA, &["status", "-j", jobs, "."]);
         let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines[0], format!("## 查看状态 / 2 个仓库{suffix}"));
+        assert_eq!(lines[0], format!("# 查看状态 / 2 个仓库{suffix}"));
         let mut names = Vec::new();
         for index in 1..=2 {
             let name = lines[index + 1]
@@ -135,7 +140,7 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
             assert!(
                 lines[4..]
                     .iter()
-                    .any(|line| *line == format!("## {index}/2 {name}")),
+                    .any(|line| *line == format!("# {index} {name}")),
                 "{log}"
             );
         }
@@ -144,9 +149,39 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
         if jobs != "1" {
             let first = log.find("INFO  进度 1/2").unwrap();
             let last = log.find("INFO  进度 2/2").unwrap();
-            assert!(log.find("## 1/2 ").unwrap() < last);
-            assert!(log.find("## 2/2 ").unwrap() < last);
+            assert!(log.find("# 1 ").unwrap() < last);
+            assert!(log.find("# 2 ").unwrap() < last);
             assert!(first < last, "{log}");
+        }
+    }
+}
+
+#[test]
+fn branch_steps_use_their_repository_number_in_both_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["api", "tools"] {
+        git(root, &["init", "-b", "master", name]);
+        git(root, &["-C", name, "commit", "--allow-empty", "-m", "init"]);
+        git(root, &["-C", name, "branch", "dev"]);
+    }
+    for (jobs, target) in [("1", "dev"), ("2", "master")] {
+        let log = run(root, PMA, &["branch", "switch", target, "-j", jobs, "."]);
+        for index in 1..=2 {
+            let entry = log
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("  {index} | ")))
+                .unwrap();
+            let title = format!("# {index} {entry}");
+            let block = log
+                .split_once(&title)
+                .unwrap()
+                .1
+                .split("\n# ")
+                .next()
+                .unwrap();
+            assert!(block.contains(&format!("## {index}.1 ")), "{log}");
+            assert!(block.contains(&format!("git checkout {target}")), "{log}");
         }
     }
 }

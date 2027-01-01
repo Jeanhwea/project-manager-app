@@ -129,12 +129,16 @@ fn process_repo_buffered<C: MultiRepo>(
     progress: &SyncProgress,
 ) -> RepoOutcome {
     output::capture_start();
-    output::repo_header(index + 1, total, root, repo_path);
+    let number = output::TaskNumber {
+        index: index + 1,
+        total,
+    };
+    output::repo_header(number, root, repo_path);
 
     let mut result = ExecutionResult::new();
     let status = match cmd.collect(repo_path) {
         Ok(ctx) => match cmd.plan(&ctx, repo_path) {
-            Ok(plan) => match cmd.execute(&plan) {
+            Ok(plan) => match cmd.execute(&plan, number) {
                 Ok(executed) => {
                     let status = if executed.is_success() {
                         RepoStatus::Success

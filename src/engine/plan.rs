@@ -13,13 +13,19 @@ use std::time::{Duration, Instant};
 
 /// 不设时间上限地执行计划
 pub fn run_plan(plan: &ExecutionPlan) -> Result<ExecutionResult> {
-    run_plan_with_deadline(plan, None)
+    let parent = plan
+        .messages()
+        .iter()
+        .any(|msg| matches!(msg, DisplayMessage::Header { .. }))
+        .then_some(output::TaskNumber::SINGLE);
+    run_plan_with_deadline(plan, None, parent)
 }
 
 /// 执行计划，`deadline` 到了会中止后续步骤；dry-run 计划只打印不落地
 pub fn run_plan_with_deadline(
     plan: &ExecutionPlan,
     deadline: Option<Instant>,
+    parent: Option<output::TaskNumber>,
 ) -> Result<ExecutionResult> {
     if plan.dry_run() {
         // dry-run 不产生副作用，因此直接返回空结果，deadline 也一并忽略
@@ -28,7 +34,7 @@ pub fn run_plan_with_deadline(
             title.push_str(&format!(" / {stages}"));
         }
         output::dry_run_header(&title);
-        display_plan(plan);
+        display_plan(plan, parent);
         return Ok(ExecutionResult::new());
     }
 
@@ -43,8 +49,8 @@ pub fn run_plan_with_deadline(
     let runner = GitCommandRunner::new();
     let mut result = ExecutionResult::new();
 
-    for (phase, title) in phase_sections(plan) {
-        output::section(&title);
+    for (phase, step) in phase_sections(plan) {
+        output::phase_header(parent, step, phase.label());
 
         if !run_phase(phase, &runner, &mut result, deadline) {
             return Ok(result);
@@ -68,25 +74,17 @@ fn planned_stages(plan: &ExecutionPlan) -> Option<String> {
 }
 
 // 正式执行和预览沿用概览的阶段顺序。保留纯提示阶段，但不占用操作阶段的编号。
-fn phase_sections(plan: &ExecutionPlan) -> impl Iterator<Item = (&Phase, String)> {
-    let total = plan
-        .phases()
-        .iter()
-        .filter(|phase| phase.operation_count() > 0)
-        .count();
+fn phase_sections(plan: &ExecutionPlan) -> impl Iterator<Item = (&Phase, Option<usize>)> {
     let mut index = 0;
     plan.phases()
         .iter()
         .filter(|phase| !phase.is_empty())
         .map(move |phase| {
-            let title = if total > 1 && phase.operation_count() > 0 {
+            let step = (phase.operation_count() > 0).then(|| {
                 index += 1;
-                let number = output::TaskNumber { index, total }.fraction();
-                format!("{number} {}", phase.label())
-            } else {
-                phase.label().to_owned()
-            };
-            (phase, title)
+                index
+            });
+            (phase, step)
         })
 }
 
@@ -271,7 +269,7 @@ fn recovery_hint(failed_op: &Operation, executed_count: usize) -> String {
 }
 
 /// 只打印计划不做任何改动，用于 dry-run；计划为空时提示"无操作"
-pub fn display_plan(plan: &ExecutionPlan) {
+fn display_plan(plan: &ExecutionPlan, parent: Option<output::TaskNumber>) {
     let has_operations = plan.operation_count() > 0;
     if !has_operations && plan.messages().is_empty() && plan.footer_messages().is_empty() {
         output::skip("无操作");
@@ -280,8 +278,8 @@ pub fn display_plan(plan: &ExecutionPlan) {
 
     render_messages(plan.messages());
 
-    for (phase, title) in phase_sections(plan) {
-        output::section(&title);
+    for (phase, step) in phase_sections(plan) {
+        output::phase_header(parent, step, phase.label());
         for step in phase.steps() {
             match step {
                 Step::Op(op) => display_operation(op, true),
@@ -318,7 +316,9 @@ pub fn render_messages(messages: &[DisplayMessage]) {
 
 pub fn render_message(msg: &DisplayMessage) {
     match msg {
-        DisplayMessage::Header { title } => output::header(title),
+        DisplayMessage::Header { title } => {
+            output::task_header(output::TaskNumber::SINGLE, title)
+        }
         DisplayMessage::Section { title } => output::section(title),
         DisplayMessage::Item { label, value } => output::item(label, value),
         DisplayMessage::Detail { label, value } => output::detail(label, value),
@@ -503,6 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn phase_numbers_ignore_empty_and_message_only_phases() {
+        let mut plan = echo_plan();
+        plan.add_phase(Phase::new("空阶段"));
+        let mut notice = Phase::new("提示");
+        notice.add_message(DisplayMessage::Skip {
+            msg: "跳过".into()
+        });
+        plan.add_phase(notice);
+        plan.add_phase(echo_plan().phases()[0].clone());
+        let numbers: Vec<_> = phase_sections(&plan).map(|(_, n)| n).collect();
+        assert_eq!(numbers, [Some(1), None, Some(2)]);
+    }
+
+    #[test]
     fn test_run_plan_without_deadline_runs_all_steps() {
         let result = run_plan(&echo_plan()).unwrap();
         assert_eq!(result.executed_count(), 1);
@@ -512,7 +526,7 @@ mod tests {
     #[test]
     fn test_deadline_in_future_runs_all_steps() {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let result = run_plan_with_deadline(&echo_plan(), Some(deadline)).unwrap();
+        let result = run_plan_with_deadline(&echo_plan(), Some(deadline), None).unwrap();
         assert_eq!(result.executed_count(), 1);
         assert!(result.is_success());
     }
@@ -520,7 +534,7 @@ mod tests {
     #[test]
     fn test_deadline_already_passed_skips_remaining_steps() {
         let deadline = Instant::now() - Duration::from_secs(1);
-        let result = run_plan_with_deadline(&echo_plan(), Some(deadline)).unwrap();
+        let result = run_plan_with_deadline(&echo_plan(), Some(deadline), None).unwrap();
         assert_eq!(result.executed_count(), 0);
         assert!(!result.is_success());
         assert_eq!(result.errors()[0].description(), "同步超时");
@@ -530,7 +544,7 @@ mod tests {
     fn test_dry_run_ignores_deadline() {
         let plan = echo_plan().with_dry_run(true);
         let deadline = Instant::now() - Duration::from_secs(1);
-        let result = run_plan_with_deadline(&plan, Some(deadline)).unwrap();
+        let result = run_plan_with_deadline(&plan, Some(deadline), None).unwrap();
         assert!(result.is_success());
     }
 }

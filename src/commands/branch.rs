@@ -9,10 +9,9 @@ use crate::domain::git::GitCommandRunner;
 use crate::domain::git::GitOperation;
 use crate::domain::git::collect_context;
 use crate::domain::git::list_remote_heads;
-use crate::engine::plan;
 use crate::error::Result;
 use crate::model::git::{Branch, GitContext};
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase};
+use crate::model::plan::{DisplayMessage, ExecutionPlan, Phase};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -344,7 +343,6 @@ pub(crate) struct BranchAllContext {
 
 impl MultiRepo for BranchListArgs {
     type Context = BranchListContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         "列出分支".into()
@@ -377,15 +375,10 @@ impl MultiRepo for BranchListArgs {
 
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchCleanArgs {
     type Context = BranchCleanContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         if self.delete_unmerged {
@@ -821,15 +814,10 @@ impl MultiRepo for BranchCleanArgs {
         add_clean_summary(&mut plan, ctx, self.delete_unmerged);
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchSwitchArgs {
     type Context = BranchSwitchContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         format!("切换到分支 {}", self.branch)
@@ -865,15 +853,10 @@ impl MultiRepo for BranchSwitchArgs {
         });
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchRenameArgs {
     type Context = BranchRenameContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         format!("重命名本地分支 {} -> {}", self.old_name, self.new_name)
@@ -910,15 +893,10 @@ impl MultiRepo for BranchRenameArgs {
         });
         Ok(plan)
     }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
-    }
 }
 
 impl MultiRepo for BranchAllArgs {
     type Context = BranchAllContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         "同步其他本地分支".into()
@@ -992,10 +970,6 @@ impl MultiRepo for BranchAllArgs {
         });
 
         Ok(plan)
-    }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
     }
 }
 

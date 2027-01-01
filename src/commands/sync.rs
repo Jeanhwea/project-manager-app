@@ -102,7 +102,6 @@ impl SyncContext {
 
 impl MultiRepo for SyncArgs {
     type Context = SyncContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         let scope = if self.all_branches {
@@ -303,12 +302,12 @@ impl MultiRepo for SyncArgs {
         Ok(plan)
     }
 
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
+    fn execute(&self, plan: &ExecutionPlan, repo: output::TaskNumber) -> Result<ExecutionResult> {
         // deadline 在每次 execute 开始时现算，所以限时是针对单个仓库的，不会被并发的其它仓库吃满
         let deadline = self
             .timeout_duration()
             .map(|timeout| std::time::Instant::now() + timeout);
-        let result = plan::run_plan_with_deadline(plan, deadline)?;
+        let result = plan::run_plan_with_deadline(plan, deadline, Some(repo))?;
 
         let skipped = count_skipped_pulls(plan);
         if plan.dry_run() {

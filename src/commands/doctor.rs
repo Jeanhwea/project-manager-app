@@ -5,10 +5,9 @@ use crate::commands::MultiRepo;
 use crate::commands::RepoPathArgs;
 use crate::domain::git::GitOperation;
 use crate::domain::git::{Diagnosis, collect_context, diagnose_repo};
-use crate::engine::plan;
 use crate::error::Result;
 use crate::model::git::GitContext;
-use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase};
+use crate::model::plan::{DisplayMessage, ExecutionPlan, Phase};
 use std::path::Path;
 
 /// `pma doctor` 的命令行参数
@@ -43,7 +42,6 @@ pub(crate) struct DoctorContext {
 
 impl MultiRepo for DoctorArgs {
     type Context = DoctorContext;
-    type Plan = ExecutionPlan;
 
     fn action(&self) -> String {
         if self.fix {
@@ -139,10 +137,6 @@ impl MultiRepo for DoctorArgs {
         }
 
         Ok(plan)
-    }
-
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
     }
 }
 

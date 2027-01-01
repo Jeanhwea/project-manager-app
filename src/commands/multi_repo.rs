@@ -4,7 +4,7 @@
 use crate::domain::git::repository::{RepoInfo, RepoWalker};
 use crate::domain::runner::pool;
 use crate::error::Result;
-use crate::model::plan::ExecutionResult;
+use crate::model::plan::{ExecutionPlan, ExecutionResult};
 use crate::utils::output;
 use std::path::Path;
 
@@ -12,8 +12,6 @@ use std::path::Path;
 pub(crate) trait MultiRepo {
     /// 单个仓库的上下文
     type Context;
-    /// 单个仓库的执行计划
-    type Plan;
 
     /// 仅根据参数描述工作范围，在任何仓库查询开始前显示。
     fn action(&self) -> String;
@@ -22,8 +20,11 @@ pub(crate) trait MultiRepo {
     }
 
     fn collect(&self, repo_path: &Path) -> Result<Self::Context>;
-    fn plan(&self, ctx: &Self::Context, repo_path: &Path) -> Result<Self::Plan>;
-    fn execute(&self, plan: &Self::Plan) -> Result<ExecutionResult>;
+    fn plan(&self, ctx: &Self::Context, repo_path: &Path) -> Result<ExecutionPlan>;
+    /// 仓库序号随计划显式传递，不受线程调度和完成顺序影响。
+    fn execute(&self, plan: &ExecutionPlan, repo: output::TaskNumber) -> Result<ExecutionResult> {
+        crate::engine::plan::run_plan_with_deadline(plan, None, Some(repo))
+    }
 }
 
 /// 所有多仓库命令共用的路径与搜索深度参数
@@ -92,16 +93,16 @@ fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: u
     if jobs > 1 {
         title.push_str(&format!(" / 并发 {jobs}"));
     }
-    let title = crate::utils::command_line::redact(&title);
     if cmd.is_preview() {
-        output::dry_run_header(&title);
-    } else {
-        output::header(&title);
+        title.push_str(" / 仅预览");
     }
+    let title = crate::utils::command_line::redact(&title);
     if let [repo] = repos {
+        output::task_header(output::TaskNumber::SINGLE, &title);
         output::indented(&crate::utils::path::format_path(&repo.path));
         return;
     }
+    output::header(&title);
     output::indented(&crate::utils::path::format_path(root));
     for (index, repo) in repos.iter().enumerate() {
         output::repo_entry(index + 1, total, root, &repo.path);
@@ -112,12 +113,16 @@ fn run_serial<C: MultiRepo>(cmd: &C, root: &Path, repos: &[RepoInfo]) {
     let total = repos.len();
     for (index, repo_info) in repos.iter().enumerate() {
         let repo_path = &repo_info.path;
-        output::repo_header(index + 1, total, root, repo_path);
+        let number = output::TaskNumber {
+            index: index + 1,
+            total,
+        };
+        output::repo_header(number, root, repo_path);
 
         match cmd.collect(repo_path) {
             Ok(ctx) => match cmd.plan(&ctx, repo_path) {
                 Ok(plan) => {
-                    if let Err(e) = cmd.execute(&plan) {
+                    if let Err(e) = cmd.execute(&plan, number) {
                         output::error_chain(&e);
                     }
                 }
@@ -136,7 +141,7 @@ fn run_serial<C: MultiRepo>(cmd: &C, root: &Path, repos: &[RepoInfo]) {
 mod tests {
     use super::*;
     use crate::domain::runner::pool::SyncProgress;
-    use crate::model::plan::{DisplayMessage, ExecutionPlan};
+    use crate::model::plan::DisplayMessage;
     use std::fs;
     use std::path::PathBuf;
 
@@ -144,7 +149,6 @@ mod tests {
 
     impl MultiRepo for FakeSync {
         type Context = PathBuf;
-        type Plan = ExecutionPlan;
 
         fn action(&self) -> String {
             "测试同步".into()
@@ -161,12 +165,6 @@ mod tests {
                 value: ctx.display().to_string(),
             });
             Ok(plan)
-        }
-
-        fn execute(&self, _plan: &ExecutionPlan) -> Result<ExecutionResult> {
-            let mut result = ExecutionResult::new();
-            result.add_executed();
-            Ok(result)
         }
     }
 

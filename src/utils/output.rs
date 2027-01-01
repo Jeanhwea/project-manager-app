@@ -118,10 +118,8 @@ pub struct TaskNumber {
 }
 
 impl TaskNumber {
-    /// 仓库和执行阶段共用编号格式。
-    pub fn fraction(self) -> String {
-        format!("{}/{}", self.aligned(), self.total)
-    }
+    /// 单项任务的一级编号。
+    pub const SINGLE: Self = Self { index: 1, total: 1 };
 
     fn aligned(self) -> String {
         format!(
@@ -222,8 +220,25 @@ fn print_line(line: &str) {
     }
 }
 
+/// 打印一级标题，概览和汇总不占任务编号。
 pub fn header(title: &str) {
-    print_line(&format!("{} {}", "##".blue().bold(), title.bold()));
+    print_line(&format!("{} {}", "#".blue().bold(), title.bold()));
+}
+
+/// 打印一级任务标题。
+pub fn task_header(number: TaskNumber, title: &str) {
+    header(&format!("{} {title}", number.aligned()));
+}
+
+/// 已有任务标题时，步骤沿用对应任务号。纯提示只显示标题。
+pub fn phase_header(parent: Option<TaskNumber>, step: Option<usize>, title: &str) {
+    blank();
+    let (marker, title) = match (parent, step) {
+        (Some(parent), Some(index)) => ("##", format!("{}.{index} {title}", parent.aligned())),
+        (None, Some(index)) => ("#", format!("{index} {title}")),
+        (_, None) => ("##", title.to_owned()),
+    };
+    print_line(&format!("{} {}", marker.blue().bold(), title.bold()));
 }
 
 pub fn section(title: &str) {
@@ -242,10 +257,10 @@ pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
 }
 
 /// 单仓库已经在概览中显示了完整路径。
-pub fn repo_header(index: usize, total: usize, root: &Path, path: &Path) {
-    if total > 1 {
-        let number = TaskNumber { index, total }.fraction();
-        section(&format!("{number} {}", repo_label(root, path)));
+pub fn repo_header(number: TaskNumber, root: &Path, path: &Path) {
+    if number.total > 1 {
+        blank();
+        task_header(number, &repo_label(root, path));
     }
 }
 
