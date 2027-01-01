@@ -70,7 +70,12 @@ pub(crate) fn resolve_jobs(jobs: usize, total: usize) -> usize {
 ///
 /// worker 通过共享游标领取仓库下标，仓库的输出先缓冲到内存、整块打印以避免交错，
 /// 结果统一收集后进汇总；全部 worker 结束（由 `thread::scope` 保证）再打印总结 footer。
-pub(crate) fn run_parallel<C: MultiRepo + Sync>(cmd: &C, repos: &[RepoInfo], jobs: usize) {
+pub(crate) fn run_parallel<C: MultiRepo + Sync>(
+    cmd: &C,
+    root: &Path,
+    repos: &[RepoInfo],
+    jobs: usize,
+) {
     let total = repos.len();
     // 共享游标 + 各 worker 自取下标：比预先均分成 jobs 段更能吸收慢仓库带来的倾斜
     let cursor = AtomicUsize::new(0);
@@ -89,8 +94,14 @@ pub(crate) fn run_parallel<C: MultiRepo + Sync>(cmd: &C, repos: &[RepoInfo], job
                         break;
                     }
                     progress.begin();
-                    let outcome =
-                        process_repo_buffered(cmd, index, total, &repos[index].path, &progress);
+                    let outcome = process_repo_buffered(
+                        cmd,
+                        index,
+                        total,
+                        root,
+                        &repos[index].path,
+                        &progress,
+                    );
                     // worker panic 会让锁中毒，这里照常取出数据继续汇总而不是二次 panic
                     outcomes
                         .lock()
@@ -113,11 +124,12 @@ fn process_repo_buffered<C: MultiRepo>(
     cmd: &C,
     index: usize,
     total: usize,
+    root: &Path,
     repo_path: &Path,
     progress: &SyncProgress,
 ) -> RepoOutcome {
     output::capture_start();
-    output::repo_header(index + 1, total, repo_path);
+    output::repo_header(index + 1, total, root, repo_path);
 
     let mut result = ExecutionResult::new();
     let status = match cmd.collect(repo_path) {

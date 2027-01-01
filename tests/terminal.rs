@@ -58,8 +58,69 @@ fn plain_preview_real_commands_and_verbose_json() {
     ] {
         assert_eq!(actual.matches(cmd).count(), 1, "{actual}");
     }
+    let overview = actual
+        .find("计划      更新版本 -> 提交与标签 / 4 项操作")
+        .unwrap();
+    assert!(overview < actual.find("==> 更新版本").unwrap(), "{actual}");
     assert!(actual.contains("OK  本地发布 v1.2.4 / 未推送"), "{actual}");
     assert!(!actual.contains("git push") && !actual.contains("~~>"));
+}
+
+#[test]
+fn sync_lists_the_repo_before_probing_and_the_plan_before_commands() {
+    let temp = fixture();
+    let root = temp.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(root, &["init", "--bare", remote.path().to_str().unwrap()]);
+    git(
+        root,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(root, &["push", "-u", "origin", "master"]);
+
+    let log = run(root, PMA, &["s", "-a", "--dry-run"]);
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines[0], "~~> 同步全部分支与标签 / 1 个仓库");
+    assert!(
+        lines[1].starts_with("  ")
+            && Path::new(lines[1].trim()).ends_with(root.file_name().unwrap()),
+        "{log}"
+    );
+    assert_eq!(lines[2], "  $ git ls-remote --heads origin", "{log}");
+    assert_eq!(log.matches("ls-remote").count(), 1);
+    assert!(!log.contains("==> 1/1 ") && !log.contains("同步其他分支"));
+    let stages = log.find("拉取当前分支 -> 拉取标签").unwrap();
+    let pull = log.find("\n  ~~> git pull origin master").unwrap();
+    assert!(stages < pull, "{log}");
+}
+
+#[test]
+fn serial_and_parallel_scans_list_all_repositories_before_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["api", "my tools"] {
+        git(root, &["init", "-b", "master", name]);
+    }
+    for (jobs, suffix) in [("1", ""), ("4", " / 并发 2")] {
+        let log = run(root, PMA, &["status", "-j", jobs, "."]);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines[0], format!("==> 查看状态 / 2 个仓库{suffix}"));
+        let mut names = Vec::new();
+        for index in 1..=2 {
+            let name = lines[index + 1]
+                .strip_prefix(&format!("  {index} | "))
+                .unwrap();
+            names.push(name);
+            assert!(
+                lines[4..]
+                    .iter()
+                    .any(|line| *line == format!("==> {index}/2 {name}")),
+                "{log}"
+            );
+        }
+        names.sort();
+        assert_eq!(names, ["api", "my tools"]);
+    }
 }
 
 #[test]
@@ -72,7 +133,7 @@ fn two_digit_remote_numbers_are_global_and_serial_mode_has_no_numbers() {
     let parallel = run(root, PMA, &["re", "-j", "3", "--dry-run"]);
     assert!(parallel.contains("并发 3 / 12 个任务"), "{parallel}");
     for index in 1..=12 {
-        let prefix = format!("    {index:>2} | ~~> git push r{index:02}");
+        let prefix = format!("  {index:>2} | ~~> git push r{index:02}");
         assert!(parallel.contains(&format!("{prefix} v1.2.4")), "{parallel}");
         assert!(parallel.contains(&format!("{prefix} master")), "{parallel}");
     }

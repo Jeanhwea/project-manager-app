@@ -183,12 +183,12 @@ pub fn flush_block(lines: &[String], progress: Option<ProgressCount>) {
     }
     let _guard = output_lock();
     let mut stdout = std::io::stdout().lock();
+    for line in lines {
+        let _ = writeln!(stdout, "{}", line);
+    }
     if let Some(progress) = &progress {
         let text = format_progress(progress.done, progress.total, progress.in_flight);
         let _ = writeln!(stdout, "{}  {text}", Status::Info.label(true));
-    }
-    for line in lines {
-        let _ = writeln!(stdout, "{}", line);
     }
     let _ = stdout.flush();
 }
@@ -217,24 +217,22 @@ pub fn section(title: &str) {
     header(title);
 }
 
-/// 仓库清单和执行分组使用相同的序号与宽度。
-pub fn repo_entry(index: usize, total: usize, path: &Path) {
-    let index = TaskNumber { index, total }.aligned();
-    indented(&format!(
-        "{index} | {}",
-        crate::utils::path::format_path(path)
-    ));
+fn repo_label(root: &Path, path: &Path) -> String {
+    crate::utils::path::format_path(path.strip_prefix(root).unwrap_or(path))
 }
 
-pub fn repo_header(index: usize, total: usize, path: &Path) {
-    if total == 1 {
-        return;
-    }
+/// 仓库清单和执行分组使用相同的序号、宽度和相对路径。
+pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
     let index = TaskNumber { index, total }.aligned();
-    section(&format!(
-        "{index}/{total} {}",
-        crate::utils::path::format_path(path)
-    ));
+    indented(&format!("{index} | {}", repo_label(root, path)));
+}
+
+/// 单仓库已经在概览中显示了完整路径。
+pub fn repo_header(index: usize, total: usize, root: &Path, path: &Path) {
+    if total > 1 {
+        let index = TaskNumber { index, total }.aligned();
+        section(&format!("{index}/{total} {}", repo_label(root, path)));
+    }
 }
 
 /// 输出一级明细，保留内容自身的空白。
@@ -433,8 +431,8 @@ mod tests {
         capture_start();
         child_line("Already up to date.");
         child_line("  original padding");
-        repo_entry(1, 12, Path::new("api"));
-        repo_entry(12, 12, Path::new("tools"));
+        repo_entry(1, 12, Path::new("work"), Path::new("work/api"));
+        repo_entry(12, 12, Path::new("work"), Path::new("work/tools"));
         assert_eq!(
             capture_finish(),
             [

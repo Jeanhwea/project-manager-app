@@ -77,10 +77,10 @@ pub fn run_multi_repo_cmd_with_jobs(
     let jobs = pool::resolve_jobs(jobs, walker.total());
     print_overview(cmd, &root, walker.repositories(), jobs);
     if jobs <= 1 {
-        run_serial(cmd, walker.repositories());
+        run_serial(cmd, &root, walker.repositories());
     } else {
         // 并行分支内部已汇总打印结果，不返回 Err
-        pool::run_parallel(cmd, walker.repositories(), jobs);
+        pool::run_parallel(cmd, &root, walker.repositories(), jobs);
     }
     Ok(())
 }
@@ -92,6 +92,7 @@ fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: u
     if jobs > 1 {
         title.push_str(&format!(" / 并发 {jobs}"));
     }
+    let title = crate::utils::command_line::redact(&title);
     if cmd.is_preview() {
         output::dry_run_header(&title);
     } else {
@@ -103,16 +104,15 @@ fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: u
     }
     output::indented(&crate::utils::path::format_path(root));
     for (index, repo) in repos.iter().enumerate() {
-        let relative = repo.path.strip_prefix(root).unwrap_or(&repo.path);
-        output::repo_entry(index + 1, total, relative);
+        output::repo_entry(index + 1, total, root, &repo.path);
     }
 }
 
-fn run_serial<C: MultiRepo>(cmd: &C, repos: &[RepoInfo]) {
+fn run_serial<C: MultiRepo>(cmd: &C, root: &Path, repos: &[RepoInfo]) {
     let total = repos.len();
     for (index, repo_info) in repos.iter().enumerate() {
         let repo_path = &repo_info.path;
-        output::repo_header(index + 1, total, repo_path);
+        output::repo_header(index + 1, total, root, repo_path);
 
         match cmd.collect(repo_path) {
             Ok(ctx) => match cmd.plan(&ctx, repo_path) {
