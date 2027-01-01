@@ -68,7 +68,10 @@ impl VersionLocation {
     }
 
     /// 预览只列出实际可编辑的构建号，忽略由脚本生成的值。
-    pub(super) fn build_numbers<'a>(&'a self, content: &'a str) -> impl Iterator<Item = (&'static str, &'a str)> {
+    pub(super) fn build_numbers<'a>(
+        &'a self,
+        content: &'a str,
+    ) -> impl Iterator<Item = (&'static str, &'a str)> {
         self.fields.iter().filter_map(move |field| {
             let label = match field.kind {
                 FieldKind::Version => return None,

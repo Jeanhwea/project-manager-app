@@ -209,12 +209,16 @@ fn build_execution_plan(args: &ReleaseArgs, ctx: &ReleaseContext) -> Result<Exec
     });
     let edit_phase = build_edit_phase(ctx)?;
     let has_changes = edit_phase.operation_count() != 0;
-    let mut paths: std::collections::HashSet<_> = ctx.config_files.iter()
-        .map(|file| file.path.as_str()).collect();
+    let mut paths: std::collections::HashSet<_> = ctx
+        .config_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
     for step in edit_phase.steps() {
         // 锁文件和新建的 version.txt 没有经过清单探测，必须单独校验。
         if let Step::Op(Operation::Git(GitOperation::Add { path, .. })) = step
-            && paths.insert(path.as_str()) {
+            && paths.insert(path.as_str())
+        {
             check_release_path(&ctx.work_dir, Path::new(path))?;
         }
     }
@@ -324,14 +328,15 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
             continue;
         }
 
+        let diffs = compute_line_diff(&relative.to_string_lossy(), original, &edited);
         edit_phase.add(EditOperation::WriteVersion {
             original: Some(original.clone()),
             path: file_path.clone(),
-            content: edited.clone(),
+            content: edited,
             description: format!("edit {}", file_path),
         });
 
-        if let Some(diff) = compute_line_diff(file_path, original, &edited) {
+        for diff in diffs {
             edit_phase.add_message(diff);
         }
         changed_files.push(file_path.as_str());
@@ -349,59 +354,50 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
     Ok(edit_phase)
 }
 
-fn compute_line_diff(file_path: &str, original: &str, edited: &str) -> Option<DisplayMessage> {
-    let old_lines: Vec<&str> = original.lines().collect();
-    let new_lines: Vec<&str> = edited.lines().collect();
-
-    // 首次补齐版本字段可能新增一行，去掉相同的首尾，避免后续行全部错位。
-    if old_lines.len() != new_lines.len() {
-        let prefix = old_lines
-            .iter()
-            .zip(&new_lines)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let old = &old_lines[prefix..];
-        let new = &new_lines[prefix..];
-        let suffix = old
+// 版本替换不改变行数，按连续的改动行分段，预览中保留真实行号。
+fn compute_line_diff(file: &str, original: &str, edited: &str) -> Vec<DisplayMessage> {
+    let old: Vec<_> = original.lines().collect();
+    let new: Vec<_> = edited.lines().collect();
+    let hunk = |start: usize, before: &[&str], after: &[&str]| DisplayMessage::Diff {
+        file: file.to_owned(),
+        old_start: start + usize::from(!before.is_empty()),
+        new_start: start + usize::from(!after.is_empty()),
+        old_lines: before.iter().map(|s| s.to_string()).collect(),
+        new_lines: after.iter().map(|s| s.to_string()).collect(),
+        old_count: before.len(),
+        new_count: after.len(),
+    };
+    if old.len() != new.len() {
+        // 首次新增版本字段时只展示插入部分，后续行不参与差异。
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let before = &old[prefix..];
+        let after = &new[prefix..];
+        let suffix = before
             .iter()
             .rev()
-            .zip(new.iter().rev())
+            .zip(after.iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        let old_count = old.len() - suffix;
-        let new_count = new.len() - suffix;
-        return Some(DisplayMessage::Diff {
-            file: file_path.to_string(),
-            old_start: prefix + usize::from(old_count != 0),
-            new_start: prefix + usize::from(new_count != 0),
-            old_lines: old[..old_count].iter().map(|s| s.to_string()).collect(),
-            new_lines: new[..new_count].iter().map(|s| s.to_string()).collect(),
-            old_count,
-            new_count,
-        });
+        return vec![hunk(
+            prefix,
+            &before[..before.len() - suffix],
+            &after[..after.len() - suffix],
+        )];
     }
-
-    let changed_lines: Vec<(String, String)> = old_lines
-        .iter()
-        .zip(new_lines.iter())
-        .filter(|(old, new)| old != new)
-        .map(|(old, new)| (old.to_string(), new.to_string()))
-        .collect();
-
-    if changed_lines.is_empty() {
-        return None;
+    let mut diffs = Vec::new();
+    let mut line = 0;
+    while line < old.len() {
+        if old[line] == new[line] {
+            line += 1;
+            continue;
+        }
+        let start = line;
+        while line < old.len() && old[line] != new[line] {
+            line += 1;
+        }
+        diffs.push(hunk(start, &old[start..line], &new[start..line]));
     }
-
-    let count = changed_lines.len();
-    Some(DisplayMessage::Diff {
-        file: file_path.to_string(),
-        old_start: 1,
-        new_start: 1,
-        old_lines: changed_lines.iter().map(|(old, _)| old.clone()).collect(),
-        new_lines: changed_lines.iter().map(|(_, new)| new.clone()).collect(),
-        old_count: count,
-        new_count: count,
-    })
+    diffs
 }
 
 fn build_git_phase(

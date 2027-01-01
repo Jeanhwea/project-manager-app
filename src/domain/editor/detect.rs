@@ -161,7 +161,9 @@ fn inspect(
         .ok_or_else(|| ReleaseError::UnknownFileType {
             path: relative.into(),
         })?;
-    if source != Source::Git && let Err(err) = check_release_path(root, &path) {
+    if source != Source::Git
+        && let Err(err) = check_release_path(root, &path)
+    {
         if !explicit && matches!(err, AppError::InvalidInput { .. }) {
             return Ok(None);
         }
@@ -216,7 +218,9 @@ fn inspect(
 // 项目清单优先，旧平台模板允许与主版本不同。仅有平台配置时也要检查相互冲突。
 fn check_versions(files: &[ReleaseFile]) -> Result<()> {
     let has_project = files.iter().any(|f| !f.platform && f.version.is_some());
-    let sources = files.iter().filter(|f| !has_project || !f.platform)
+    let sources = files
+        .iter()
+        .filter(|f| !has_project || !f.platform)
         .filter_map(|file| file.normalized().map(|v| (file, v)));
     // 优先取能保留预发布后缀的清单，再对照只能写入三段数字的 CMake 等文件。
     let Some((first, expected)) = sources.clone().min_by_key(|(f, _)| f.numeric_only) else {

@@ -52,6 +52,10 @@ fn cocos_creator_initializes_and_bumps_only_the_game_version() {
     let preview = run(root, PMA, &["re", "minor", "--dry-run"]);
     assert!(preview.contains(r#"+  "version": "0.1.0","#), "{preview}");
     assert!(!preview.contains("3.8.8"));
+    assert!(
+        preview.contains("Cocos Creator") && preview.contains("@@ -2,0 +3,1 @@"),
+        "{preview}"
+    );
     assert!(git(root, &["status", "--porcelain"]).is_empty());
 
     run(root, PMA, &["re", "minor", "--skip-push"]);
@@ -738,4 +742,35 @@ fn ignored_and_linked_inputs_are_excluded_and_permissions_survive() {
     );
     assert!(root.join("version").is_symlink());
     assert_eq!(git(root, &["diff", "--name-only", "HEAD~"]), "package.json");
+}
+
+#[test]
+fn creator_native_template_does_not_set_the_initial_game_version() {
+    let temp = repository(&[
+        (
+            "package.json",
+            r#"{"name":"game","uuid":"id","creator":{"version":"3.8.8"}}"#,
+        ),
+        (
+            "settings/v2/packages/project.json",
+            r#"{"__version__":"1.0.6"}"#,
+        ),
+        (
+            "native/engine/android/app/build.gradle.kts",
+            "android { defaultConfig {\nversionName = \"9.0\"\nminSdk = 26\nversionCode = 7\n} }\n",
+        ),
+    ]);
+    let root = temp.path();
+    let preview = run(root, PMA, &["re", "minor", "--dry-run"]);
+    for item in [
+        "Cocos Creator",
+        "v0.1.0",
+        "Android 构建号 7",
+        "@@ -2,1 +2,1 @@",
+        "@@ -4,1 +4,1 @@",
+    ] {
+        assert!(preview.contains(item), "{preview}");
+    }
+    assert!(!preview.contains("minSdk"));
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
 }
