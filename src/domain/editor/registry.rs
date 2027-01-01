@@ -18,6 +18,7 @@ use std::path::Path;
 /// 已注册编辑器的集合。
 pub struct EditorRegistry {
     editors: Vec<Box<dyn FileEditor>>,
+    manifest_names: Vec<String>,
 }
 
 impl std::fmt::Debug for EditorRegistry {
@@ -34,16 +35,17 @@ impl EditorRegistry {
     pub fn new() -> Self {
         Self {
             editors: Vec::new(),
+            manifest_names: Vec::new(),
         }
     }
 
     /// 注册全部内置编辑器，顺序决定了文件名的匹配优先级。
     pub fn default_with_editors() -> Self {
         Self::new()
-            .register(CargoTomlEditor)
-            .register(PackageJsonEditor)
+            .register_manifest(CargoTomlEditor)
+            .register_manifest(PackageJsonEditor)
             .register(VersionTextEditor)
-            .register(CMakeListsEditor)
+            .register_manifest(CMakeListsEditor)
             .register(GameEditor::Gradle)
             .register(GameEditor::AndroidProperties)
             .register(GameEditor::AndroidManifest)
@@ -52,11 +54,23 @@ impl EditorRegistry {
             .register(GameEditor::Unity)
             .register(GameEditor::Godot)
             .register(HomebrewFormulaEditor)
-            .register(PomXmlEditor)
+            .register_manifest(PomXmlEditor)
             .register(PythonVersionEditor)
-            .register(PyprojectEditor)
-            .register(TauriConfEditor)
-            .register(AppJsonEditor)
+            .register_manifest(PyprojectEditor)
+            .register_manifest(TauriConfEditor)
+            .register_manifest(AppJsonEditor)
+    }
+
+    // 只有项目清单能独立标识子项目，平台模板和源码中的版本仍按候选路径查找。
+    fn register_manifest(mut self, editor: impl FileEditor + 'static) -> Self {
+        self.manifest_names
+            .extend(editor.file_patterns().iter().map(|name| name.to_string()));
+        self.register(editor)
+    }
+
+    /// 按注册顺序返回可在子目录中识别的项目清单文件名。
+    pub(super) fn manifest_names(&self) -> &[String] {
+        &self.manifest_names
     }
 
     /// 追加一个编辑器并返回自身，便于链式注册。

@@ -1,12 +1,14 @@
 //! 配置文件的发现、读取与改写编排：决定 release 要改哪些文件、怎么改，
 //! 以及在改完配置文件后再顺带更新哪些 lockfile 并把它们加入 git。
 
-use super::{EditorRegistry, FileEditor};
+use super::{EditorError, EditorRegistry, FileEditor};
+use crate::domain::git::release::{is_gitignored, subproject_files};
 use crate::domain::git::{GitOperation, ReleaseError};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::model::operation::ShellOperation;
 use crate::model::plan::{AddOperation, DisplayMessage};
 use crate::utils;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 从同一个项目根目录解析命令行、.pma.json 和自动发现的路径。
@@ -17,7 +19,7 @@ pub fn resolve_config_files(
 ) -> Result<Vec<String>> {
     let detected;
     let files = if files.is_empty() {
-        detected = detect_config_files(registry, root)?;
+        detected = discover(registry, root, Discovery::Release)?;
         &detected
     } else {
         files
@@ -36,33 +38,82 @@ pub fn resolve_config_files(
     Ok(paths)
 }
 
-/// 返回相对项目根目录的版本源文件，供自动发布及生成 .pma.json 共用。
+/// 生成 .pma.json 时列出全部候选，便于用户选择需要同步的项目。
 pub fn detect_config_files(registry: &EditorRegistry, root: &Path) -> Result<Vec<String>> {
-    let mut result = Vec::new();
+    discover(registry, root, Discovery::Init)
+}
+
+enum Discovery {
+    Init,
+    Release,
+}
+
+fn discover(registry: &EditorRegistry, root: &Path, mode: Discovery) -> Result<Vec<String>> {
+    let mut files = Vec::new();
     for candidate in registry.candidate_files() {
         for relative in expand_glob_pattern(root, candidate) {
             let path = root.join(&relative);
-            if !path.is_file() {
-                continue;
+            if path.is_file() && static_version(registry, root, &relative)?.is_some() {
+                files.push(relative);
             }
-            let Some(editor) = registry.detect_editor(&path) else {
-                continue;
-            };
-            // Gradle、plist 或原生工程可能只引用其他文件生成的值，不能把引用替换成常量。
-            if editor.is_platform_config() || relative == "CMakeLists.txt" {
-                let content =
-                    std::fs::read_to_string(&path).map_err(|source| ReleaseError::ReadFile {
-                        path: relative.clone(),
-                        source,
-                    })?;
-                if editor.find_version(&content).is_none() {
-                    continue;
-                }
-            }
-            result.push(relative);
         }
     }
-    Ok(result)
+    // 根项目有版本时保留原发布范围，不把其他项目顺带升级。
+    if !files.is_empty() {
+        return Ok(files);
+    }
+
+    let mut baseline = None;
+    for file in subproject_files(root, registry.manifest_names())? {
+        let Some(version) = static_version(registry, root, &file)? else {
+            continue;
+        };
+        // 初始化时列出全部候选，自动发布时才要求子项目共用同一版本。
+        if matches!(mode, Discovery::Release) {
+            let (first, expected) =
+                baseline.get_or_insert_with(|| (file.clone(), version.clone()));
+            if version != *expected {
+                return Err(AppError::InvalidInput {
+                    reason: format!(
+                        "{first} 的版本 {expected} 与 {file} 的版本 {version} 不一致，请在 .pma.json 或命令行指定要一起发布的文件"
+                    ),
+                });
+            }
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+fn static_version(
+    registry: &EditorRegistry,
+    root: &Path,
+    relative: &str,
+) -> Result<Option<String>> {
+    let path = root.join(relative);
+    let Some(editor) = registry.detect_editor(&path) else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(path).map_err(|source| ReleaseError::ReadFile {
+        path: relative.to_owned(),
+        source,
+    })?;
+    // 自动探测跳过继承、引用和动态版本，语法错误仍须报告，避免只发布一部分文件。
+    let location = match editor.parse(&content) {
+        Ok(location) => location,
+        Err(EditorError::VersionNotFound(_)) => return Ok(None),
+        Err(source) => {
+            return Err(EditorError::ConfigFile {
+                path: relative.to_owned(),
+                source: Box::new(source),
+            }
+            .into());
+        }
+    };
+    Ok(location
+        .project_version()
+        .and_then(|range| content.get(range))
+        .map(str::to_owned))
 }
 
 /// 把形如 `{}/package.json` 的候选模板展开成目录中各子目录下的实际路径。
@@ -100,23 +151,88 @@ fn expand_glob_pattern(root: &Path, pattern: &str) -> Vec<String> {
     results
 }
 
-/// 改完配置文件后，把对应生态的 lockfile 更新操作追加到执行计划中。
-pub fn add_lockfile_operations(plan: &mut impl AddOperation, config_file: &str) {
-    if config_file.ends_with("Cargo.toml") {
-        add_cargo_lock_operations(plan, config_file);
-    } else if config_file.ends_with("package.json") {
-        add_js_lockfile_operations(plan, config_file);
-    } else if config_file.ends_with("pyproject.toml") {
-        add_uv_lock_operations(plan, config_file);
+/// 所有清单写入后，每个包或工作区的锁文件只刷新一次。
+pub fn add_lockfile_operations(plan: &mut impl AddOperation, root: &Path, files: &[&str]) {
+    let mut handled = HashSet::new();
+    for file in files {
+        let path = Path::new(file);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dir = parent_dir(path);
+        let owner = lockfile_owner(root, dir, name);
+        if !handled.insert((owner, name)) {
+            continue;
+        }
+        match name {
+            "Cargo.toml" => add_cargo_lock_operations(plan, owner),
+            "package.json" => add_js_lockfile_operations(plan, owner),
+            "pyproject.toml" => add_uv_lock_operations(plan, owner),
+            _ => {}
+        }
     }
 }
 
-fn add_uv_lock_operations(plan: &mut impl AddOperation, pyproject_path: &str) {
-    use crate::domain::git::release::is_gitignored;
+const JS_LOCKFILES: &[(&str, &str, &[&str])] = &[
+    ("pnpm-lock.yaml", "pnpm", &["install", "--lockfile-only"]),
+    (
+        "yarn.lock",
+        "yarn",
+        &["install", "--mode", "update-lockfile"],
+    ),
+    (
+        "package-lock.json",
+        "npm",
+        &["install", "--package-lock-only"],
+    ),
+    ("bun.lock", "bun", &["install"]),
+];
 
-    let dir = parent_dir(Path::new(pyproject_path));
+fn lockfile_owner<'a>(root: &Path, dir: &'a Path, name: &str) -> &'a Path {
+    // 独立锁文件优先。向上查找时只认声明了工作区的目录，且不越过 --no-root 边界。
+    let local = match name {
+        "Cargo.toml" => dir.join("Cargo.lock").is_file(),
+        "package.json" => JS_LOCKFILES
+            .iter()
+            .any(|(lock, ..)| dir.join(lock).is_file()),
+        "pyproject.toml" => dir.join("uv.lock").is_file(),
+        _ => return dir,
+    };
+    if local {
+        return dir;
+    }
+    dir.ancestors()
+        .take_while(|p| p.starts_with(root))
+        .find(|p| declares_workspace(p, name))
+        .unwrap_or(dir)
+}
+
+fn declares_workspace(dir: &Path, name: &str) -> bool {
+    if name == "package.json" && dir.join("pnpm-workspace.yaml").is_file() {
+        return true;
+    }
+    let Ok(content) = std::fs::read_to_string(dir.join(name)) else {
+        return false;
+    };
+    match name {
+        "package.json" => serde_json::from_str::<serde_json::Value>(&content).is_ok_and(|doc| {
+            doc.get("workspaces")
+                .is_some_and(|w| w.is_array() || w.is_object())
+        }),
+        "Cargo.toml" => content
+            .parse::<toml_edit::DocumentMut>()
+            .is_ok_and(|doc| doc.contains_key("workspace")),
+        "pyproject.toml" => content.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("tool")
+                .and_then(|tool| tool.get("uv")?.get("workspace"))
+                .is_some()
+        }),
+        _ => false,
+    }
+}
+
+fn add_uv_lock_operations(plan: &mut impl AddOperation, dir: &Path) {
     let lock_path = dir.join("uv.lock");
-
     // lockfile 不存在或被 gitignore 时不处理：无需更新，也不该被 git add
     if !lock_path.exists() || is_gitignored(&lock_path) {
         return;
@@ -144,10 +260,8 @@ fn add_uv_lock_operations(plan: &mut impl AddOperation, pyproject_path: &str) {
     });
 }
 
-fn add_cargo_lock_operations(plan: &mut impl AddOperation, cargo_toml_path: &str) {
-    use crate::domain::git::release::is_gitignored;
-
-    let dir = parent_dir(Path::new(cargo_toml_path));
+fn add_cargo_lock_operations(plan: &mut impl AddOperation, dir: &Path) {
+    let cargo_toml_path = dir.join("Cargo.toml");
     let lock_path = dir.join("Cargo.lock");
 
     if !lock_path.exists() || is_gitignored(&lock_path) {
@@ -155,7 +269,7 @@ fn add_cargo_lock_operations(plan: &mut impl AddOperation, cargo_toml_path: &str
     }
 
     // 能拿到包名就精确更新该包；workspace 根文件没有包名，退化为整体更新
-    if let Ok(package_name) = read_cargo_package_name(cargo_toml_path) {
+    if let Ok(package_name) = read_cargo_package_name(&cargo_toml_path.to_string_lossy()) {
         plan.add_op(ShellOperation::Run {
             program: "cargo".to_string(),
             args: vec![
@@ -167,7 +281,7 @@ fn add_cargo_lock_operations(plan: &mut impl AddOperation, cargo_toml_path: &str
             description: format!("cargo update --package {}", package_name),
             optional: true,
         });
-    } else if is_cargo_workspace_root(cargo_toml_path) {
+    } else if declares_workspace(dir, "Cargo.toml") {
         plan.add_op(ShellOperation::Run {
             program: "cargo".to_string(),
             args: vec!["update".to_string(), "--workspace".to_string()],
@@ -186,50 +300,9 @@ fn add_cargo_lock_operations(plan: &mut impl AddOperation, cargo_toml_path: &str
     });
 }
 
-fn is_cargo_workspace_root(cargo_toml_path: &str) -> bool {
-    let Ok(content) = std::fs::read_to_string(cargo_toml_path) else {
-        return false;
-    };
-    content
-        .parse::<toml_edit::DocumentMut>()
-        .map(|doc| doc.contains_key("workspace"))
-        .unwrap_or(false)
-}
-
-fn add_js_lockfile_operations(plan: &mut impl AddOperation, package_json_path: &str) {
-    use crate::domain::git::release::is_gitignored;
-
-    let pkg_dir = parent_dir(Path::new(package_json_path));
-
-    if try_existing_js_lockfile(plan, pkg_dir, &is_gitignored) {
-        return;
-    }
-
-    add_pnpm_fallback(plan, pkg_dir, &is_gitignored);
-}
-
-fn try_existing_js_lockfile(
-    plan: &mut impl AddOperation,
-    pkg_dir: &Path,
-    is_gitignored: &dyn Fn(&Path) -> bool,
-) -> bool {
-    let lockfiles: &[(&str, &str, &[&str])] = &[
-        ("pnpm-lock.yaml", "pnpm", &["install", "--lockfile-only"]),
-        (
-            "yarn.lock",
-            "yarn",
-            &["install", "--mode", "update-lockfile"],
-        ),
-        (
-            "package-lock.json",
-            "npm",
-            &["install", "--package-lock-only"],
-        ),
-        ("bun.lock", "bun", &["install"]),
-    ];
-
+fn add_js_lockfile_operations(plan: &mut impl AddOperation, pkg_dir: &Path) {
     // 按 lockfile 类型挑工具；命中第一个真实存在的 lockfile 后就不再考虑其它
-    for (lock_name, cmd, args) in lockfiles {
+    for (lock_name, cmd, args) in JS_LOCKFILES {
         let lock_path = pkg_dir.join(lock_name);
         if !lock_path.exists() || is_gitignored(&lock_path) {
             continue;
@@ -238,7 +311,7 @@ fn try_existing_js_lockfile(
             plan.add_msg(DisplayMessage::Warning {
                 msg: format!("未检测到 {} 命令，跳过 {} 更新", cmd, lock_name),
             });
-            return true;
+            return;
         }
         let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         plan.add_op(ShellOperation::Run {
@@ -254,36 +327,8 @@ fn try_existing_js_lockfile(
             path: path_str,
             working_dir: PathBuf::from("."),
         });
-        return true;
+        return;
     }
-    false
-}
-
-fn add_pnpm_fallback(
-    plan: &mut impl AddOperation,
-    pkg_dir: &Path,
-    is_gitignored: &dyn Fn(&Path) -> bool,
-) {
-    if utils::is_command_available("pnpm") {
-        let lock_path = pkg_dir.join("pnpm-lock.yaml");
-        if !is_gitignored(&lock_path) {
-            plan.add_op(ShellOperation::Run {
-                program: "pnpm".to_string(),
-                args: vec!["install".to_string(), "--lockfile-only".to_string()],
-                dir: Some(pkg_dir.to_path_buf()),
-                description: "pnpm install --lockfile-only".to_string(),
-                optional: true,
-            });
-        }
-    }
-    #[cfg(target_os = "windows")]
-    let warning_msg = "未检测到 pnpm 命令，跳过 pnpm lockfile 更新。在 Windows 环境中，建议安装 pnpm 或使用 npm";
-    #[cfg(not(target_os = "windows"))]
-    let warning_msg = "未检测到 pnpm 命令，跳过 pnpm lockfile 更新";
-
-    plan.add_msg(DisplayMessage::Warning {
-        msg: warning_msg.to_string(),
-    });
 }
 
 /// 解析 tag、读取文件、改版本号并校验结果，返回改写前后的完整内容。
@@ -316,9 +361,8 @@ pub fn read_file_version(editor: &dyn FileEditor, config_file: &str) -> Result<S
         path: config_file.to_string(),
         source: e,
     })?;
-    let location = editor.parse(&content)?;
-    let version = location
-        .project_version()
+    let version = editor
+        .find_version(&content)
         .and_then(|pos| content.get(pos))
         .ok_or_else(|| ReleaseError::VersionFieldNotFound {
             path: config_file.to_string(),

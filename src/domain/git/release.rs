@@ -2,8 +2,12 @@
 //! 只做判定与计算，写文件、提交、打 tag 由命令层丢给 plan/execute。
 
 use super::GitCommandRunner;
+use super::repository::find_repository_upwards;
+use crate::domain::config::ConfigManager;
 use crate::domain::editor::{BumpType, Version};
 use crate::model::git::GitContext;
+use crate::model::project_config::PROJECT_CONFIG_FILE;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// release 前置检查失败的原因
@@ -153,6 +157,59 @@ pub fn validate_git_state(
         commit_message,
         used_fallback,
     })
+}
+
+/// 一次查询仓库内的子项目清单，保留尚未暂存但未被忽略的文件。
+pub fn subproject_files(root: &Path, names: &[String]) -> super::Result<Vec<String>> {
+    if names.is_empty() || find_repository_upwards(root).is_none() {
+        return Ok(Vec::new());
+    }
+    let patterns: Vec<_> = names.iter().map(|name| format!("*/{name}")).collect();
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ];
+    args.extend(patterns.iter().map(String::as_str));
+    let output = GitCommandRunner::new().run_local(&args, Some(root))?;
+    let skip = ConfigManager::load_config().repository.skip_dirs;
+    // 先按目录排序，同一目录里的清单沿用编辑器的注册顺序。
+    let mut files = BTreeSet::new();
+    for file in output.split_terminator('\0') {
+        let Some((parent, name)) = file.rsplit_once('/') else {
+            continue;
+        };
+        let Some(priority) = names.iter().position(|n| n == name) else {
+            continue;
+        };
+        let mut dir = root.to_path_buf();
+        // Git 索引可能仍保留已删除或已被链接替换的路径，不跨越独立项目边界。
+        if parent.split('/').any(|part| {
+            dir.push(part);
+            part.starts_with('.')
+                || part == "vendor"
+                || skip.iter().any(|s| s == part)
+                || !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                || dir.join(".git").exists()
+                || dir.join(PROJECT_CONFIG_FILE).exists()
+        }) {
+            continue;
+        }
+        if dir
+            .join(name)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+        {
+            files.insert((parent, priority, file));
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|(_, _, file)| file.to_owned())
+        .collect())
 }
 
 /// 判断文件是否被 .gitignore 忽略；取不到文件名或父目录时保守返回 false
