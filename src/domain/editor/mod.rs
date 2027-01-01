@@ -15,6 +15,7 @@ mod homebrew;
 mod package_json;
 mod pom_xml;
 mod position;
+mod project;
 mod project_py;
 mod pyproject;
 mod registry;
@@ -24,13 +25,13 @@ mod version_text;
 
 /// 配置文件的发现、读取与改写编排入口。
 pub use detect::{
-    add_lockfile_operations, compute_edited_content, detect_config_files,
-    extract_fallback_version, read_file_version, resolve_config_files,
+    ReleaseFile, add_lockfile_operations, check_release_path, detect_config_files,
+    extract_fallback_version, resolve_config_files,
 };
 /// 编辑器模块的错误类型与 Result 别名。
 pub use error::{EditorError, Result};
 /// FileEditor trait 与写文件的辅助函数。
-pub use file_editor::{FileEditor, write_with_backup};
+pub use file_editor::{FileEditor, write_version, write_with_backup};
 /// 项目版本与构建号在原文中的位置。
 pub use position::VersionLocation;
 /// 按文件名把路径分发到具体编辑器的注册表。

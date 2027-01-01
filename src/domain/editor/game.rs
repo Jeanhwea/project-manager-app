@@ -357,6 +357,7 @@ impl FileEditor for GameEditor {
                 "proj.android/taptap/build.gradle.kts",
                 "proj.android-studio/app/build.gradle",
                 "native/engine/android/app/build.gradle",
+                "native/engine/android/app/build.gradle.kts",
             ],
             Self::AndroidProperties => vec![
                 "gradle.properties",
@@ -376,6 +377,7 @@ impl FileEditor for GameEditor {
                 "proj.android/taptap/src/main/AndroidManifest.xml",
                 "proj.android-studio/app/AndroidManifest.xml",
                 "native/engine/android/app/AndroidManifest.xml",
+                "native/engine/android/app/src/main/AndroidManifest.xml",
             ],
             Self::Plist => vec![
                 "Info.plist",
@@ -398,7 +400,7 @@ impl FileEditor for GameEditor {
     }
 
     fn is_platform_config(&self) -> bool {
-        true
+        !matches!(self, Self::Unity | Self::Godot)
     }
 
     fn parse(&self, content: &str) -> Result<VersionLocation> {

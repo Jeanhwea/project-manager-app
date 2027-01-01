@@ -1,107 +1,190 @@
-//! 配置文件的发现、读取与改写编排：决定 release 要改哪些文件、怎么改，
-//! 以及在改完配置文件后再顺带更新哪些 lockfile 并把它们加入 git。
+//! 发布清单的探测与校验，锁文件由相应的包管理器统一刷新。
 
-use super::{EditorError, EditorRegistry, FileEditor};
+use super::project::{file_kind, python_package};
+use super::{EditorError, EditorRegistry, Version};
 use crate::domain::git::release::{is_gitignored, subproject_files};
 use crate::domain::git::{GitOperation, ReleaseError};
 use crate::error::{AppError, Result};
 use crate::model::operation::ShellOperation;
 use crate::model::plan::{AddOperation, DisplayMessage};
 use crate::utils;
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-/// 从同一个项目根目录解析命令行、.pma.json 和自动发现的路径。
+/// 探测、基准计算与改写共用同一份原文，避免多次读取产生不同的版本。
+#[derive(Debug)]
+pub struct ReleaseFile {
+    pub path: String,
+    pub content: String,
+    pub version: Option<String>,
+    pub kind: String,
+    platform: bool,
+    numeric_only: bool,
+}
+
+impl ReleaseFile {
+    fn normalized(&self) -> Option<String> {
+        let value = self.version.as_ref()?;
+        if super::position::dotted_number(value) {
+            match value.matches('.').count() {
+                0 => return Some(format!("{value}.0.0")),
+                1 => return Some(format!("{value}.0")),
+                _ => {}
+            }
+        }
+        Some(value.clone())
+    }
+}
+
+/// 显式选择优先，只有自动发布才拦截版本冲突。
 pub fn resolve_config_files(
     registry: &EditorRegistry,
     root: &Path,
     files: &[String],
-) -> Result<Vec<String>> {
-    let detected;
-    let files = if files.is_empty() {
-        detected = discover(registry, root, Discovery::Release)?;
-        &detected
-    } else {
-        files
-    };
-    let mut paths = Vec::new();
+) -> Result<Vec<ReleaseFile>> {
+    if files.is_empty() {
+        let detected = discover(registry, root)?;
+        check_versions(&detected)?;
+        return Ok(detected);
+    }
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
     for file in files {
         let path = root.join(file);
-        if registry.detect_editor(&path).is_none() {
-            return Err(ReleaseError::UnknownFileType { path: file.clone() }.into());
-        }
-        let path = path.to_string_lossy().replace('\\', "/");
-        if !paths.contains(&path) {
-            paths.push(path);
+        let relative = path.strip_prefix(root).map_err(|_| unsafe_path(file))?;
+        if seen.insert(relative.to_owned()) {
+            let relative = relative.to_str().ok_or_else(|| unsafe_path(file))?;
+            let parsed = inspect(registry, root, relative, Source::Explicit)?
+                .ok_or_else(|| ReleaseError::VersionFieldNotFound { path: file.clone() })?;
+            selected.push(parsed);
         }
     }
-    Ok(paths)
+    Ok(selected)
 }
 
-/// 生成 .pma.json 时列出全部候选，便于用户选择需要同步的项目。
+/// 生成 .pma.json 时列出所有候选，让用户可以缩小范围。
 pub fn detect_config_files(registry: &EditorRegistry, root: &Path) -> Result<Vec<String>> {
-    discover(registry, root, Discovery::Init)
+    Ok(discover(registry, root)?
+        .into_iter()
+        .map(|file| {
+            Path::new(&file.path)
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect())
 }
 
-enum Discovery {
-    Init,
-    Release,
-}
-
-fn discover(registry: &EditorRegistry, root: &Path, mode: Discovery) -> Result<Vec<String>> {
+fn discover(registry: &EditorRegistry, root: &Path) -> Result<Vec<ReleaseFile>> {
     let mut files = Vec::new();
-    for candidate in registry.candidate_files() {
-        for relative in expand_glob_pattern(root, candidate) {
-            let path = root.join(&relative);
-            if path.is_file() && static_version(registry, root, &relative)?.is_some() {
-                files.push(relative);
+    let mut candidates = registry
+        .candidate_files()
+        .into_iter()
+        .flat_map(|pattern| expand_glob_pattern(root, pattern))
+        .collect::<Vec<_>>();
+    // pyproject 声明的包名将 src 布局和扁平布局限定到同名包，避免扫到工具和依赖。
+    if let Some(package) = python_package(root) {
+        candidates.retain(|path| !path.ends_with("/__version__.py"));
+        for dir in [package.clone(), format!("src/{package}")] {
+            for name in ["__version__.py", "__init__.py", "version.py"] {
+                candidates.push(format!("{dir}/{name}"));
             }
         }
     }
-    // 根项目有版本时保留原发布范围，不把其他项目顺带升级。
-    if !files.is_empty() {
-        return Ok(files);
+    for relative in candidates {
+        if let Some(file) = inspect(registry, root, &relative, Source::Root)? {
+            files.push(file);
+        }
     }
-
-    let mut baseline = None;
-    for file in subproject_files(root, registry.manifest_names())? {
-        let Some(version) = static_version(registry, root, &file)? else {
-            continue;
-        };
-        // 初始化时列出全部候选，自动发布时才要求子项目共用同一版本。
-        if matches!(mode, Discovery::Release) {
-            let (first, expected) =
-                baseline.get_or_insert_with(|| (file.clone(), version.clone()));
-            if version != *expected {
-                return Err(AppError::InvalidInput {
-                    reason: format!(
-                        "{first} 的版本 {expected} 与 {file} 的版本 {version} 不一致，请在 .pma.json 或命令行指定要一起发布的文件"
-                    ),
-                });
+    if files.is_empty() {
+        for relative in subproject_files(root, registry.manifest_names())? {
+            if let Some(file) = inspect(registry, root, &relative, Source::Git)? {
+                files.push(file);
             }
         }
-        files.push(file);
     }
     Ok(files)
 }
 
-fn static_version(
+fn unsafe_path(path: &str) -> AppError {
+    AppError::InvalidInput {
+        reason: format!(
+            "{path} 不是项目内可发布的普通文件，请检查路径、链接、忽略规则或嵌套仓库"
+        ),
+    }
+}
+
+/// 自动探测和显式选择都不能穿过符号链接、.git 或独立仓库。
+pub fn check_release_path(root: &Path, path: &Path) -> Result<()> {
+    let invalid = || unsafe_path(&path.display().to_string());
+    let relative = path.strip_prefix(root).map_err(|_| invalid())?;
+    let mut entry = root.to_owned();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid());
+        };
+        entry.push(name);
+        if name == ".git" || entry.is_symlink() || (entry != path && entry.join(".git").exists())
+        {
+            return Err(invalid());
+        }
+    }
+    if (path.try_exists()? && !path.is_file()) || is_gitignored(path) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum Source {
+    Explicit,
+    Root,
+    // subproject_files 已通过 git ls-files --exclude-standard 和逐级路径检查。
+    Git,
+}
+
+fn inspect(
     registry: &EditorRegistry,
     root: &Path,
     relative: &str,
-) -> Result<Option<String>> {
+    source: Source,
+) -> Result<Option<ReleaseFile>> {
     let path = root.join(relative);
-    let Some(editor) = registry.detect_editor(&path) else {
+    let explicit = source == Source::Explicit;
+    if source == Source::Root && !path.try_exists()? {
         return Ok(None);
-    };
-    let content = std::fs::read_to_string(path).map_err(|source| ReleaseError::ReadFile {
+    }
+    let editor = registry
+        .detect_editor(&path)
+        .ok_or_else(|| ReleaseError::UnknownFileType {
+            path: relative.into(),
+        })?;
+    if source != Source::Git
+        && let Err(err) = check_release_path(root, &path)
+    {
+        if !explicit && matches!(err, AppError::InvalidInput { .. }) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    if source == Source::Root
+        && path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != root)
+            .any(|dir| dir.join(".pma.json").exists())
+    {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path).map_err(|source| ReleaseError::ReadFile {
         path: relative.to_owned(),
         source,
     })?;
-    // 自动探测跳过继承、引用和动态版本，语法错误仍须报告，避免只发布一部分文件。
-    let location = match editor.parse(&content) {
-        Ok(location) => location,
-        Err(EditorError::VersionNotFound(_)) => return Ok(None),
+    let (parsed, location) = match editor.parse_for_edit(&content) {
+        Ok(parsed) => parsed,
+        Err(EditorError::VersionNotFound(_)) if !explicit => return Ok(None),
         Err(source) => {
             return Err(EditorError::ConfigFile {
                 path: relative.to_owned(),
@@ -110,10 +193,69 @@ fn static_version(
             .into());
         }
     };
-    Ok(location
-        .project_version()
-        .and_then(|range| content.get(range))
-        .map(str::to_owned))
+    let Some(range) = location.project_version() else {
+        return Ok(None);
+    };
+    // 内存补齐的 0.0.0 不是项目已有的版本，不能参与版本冲突判断。
+    let version = matches!(parsed, Cow::Borrowed(_)).then(|| parsed[range].to_owned());
+    let mut kind = file_kind(&path, &content).to_owned();
+    for (label, value) in location.build_numbers(&parsed) {
+        kind.push_str(&format!(" · {label} {value}"));
+    }
+    Ok(Some(ReleaseFile {
+        path: path
+            .to_str()
+            .ok_or_else(|| unsafe_path(relative))?
+            .to_owned(),
+        content,
+        version,
+        kind,
+        platform: editor.is_platform_config(),
+        numeric_only: editor.numeric_only(),
+    }))
+}
+
+// 项目清单优先，旧平台模板允许与主版本不同。仅有平台配置时也要检查相互冲突。
+fn check_versions(files: &[ReleaseFile]) -> Result<()> {
+    let has_project = files.iter().any(|f| !f.platform && f.version.is_some());
+    let sources = files
+        .iter()
+        .filter(|f| !has_project || !f.platform)
+        .filter_map(|file| file.normalized().map(|v| (file, v)));
+    // 优先取能保留预发布后缀的清单，再对照只能写入三段数字的 CMake 等文件。
+    let Some((first, expected)) = sources.clone().min_by_key(|(f, _)| f.numeric_only) else {
+        return Ok(());
+    };
+    for (file, version) in sources {
+        let target = if file.numeric_only {
+            expected.split(['-', '+']).next().unwrap_or(&expected)
+        } else {
+            &expected
+        };
+        if version != target {
+            return Err(AppError::InvalidInput {
+                reason: format!(
+                    "{} 的版本 {expected} 与 {} 的版本 {version} 不一致，请在 .pma.json 或命令行指定要一起发布的文件",
+                    first.path, file.path
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 没有 Git 标签时选取最高的项目版本，平台配置仅作为后备。
+pub fn extract_fallback_version(files: &[ReleaseFile]) -> Option<String> {
+    let has_project = files.iter().any(|file| !file.platform);
+    files
+        .iter()
+        .filter(|file| !has_project || !file.platform)
+        .filter_map(|file| {
+            let value = file.normalized()?;
+            Version::parse(&value).ok()
+        })
+        .max()
+        .map(|v| v.to_string())
 }
 
 /// 把形如 `{}/package.json` 的候选模板展开成目录中各子目录下的实际路径。
@@ -137,10 +279,16 @@ fn expand_glob_pattern(root: &Path, pattern: &str) -> Vec<String> {
     };
 
     for entry in entries.flatten() {
-        if entry.path().is_dir() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
             let dir_name = entry.file_name().to_string_lossy().to_string();
             // 隐藏目录与 node_modules 里的包不是本项目成员，跳过以免误改依赖的版本号
-            if dir_name.starts_with('.') || dir_name == "node_modules" {
+            if dir_name.starts_with('.')
+                || matches!(
+                    dir_name.as_ref(),
+                    "node_modules" | "vendor" | "Pods" | "build" | "dist" | "target"
+                )
+                || (suffix == "/project.pbxproj" && !dir_name.ends_with(".xcodeproj"))
+            {
                 continue;
             }
             results.push(format!("{}{}{}", prefix, dir_name, suffix));
@@ -329,72 +477,6 @@ fn add_js_lockfile_operations(plan: &mut impl AddOperation, pkg_dir: &Path) {
         });
         return;
     }
-}
-
-/// 解析 tag、读取文件、改版本号并校验结果，返回改写前后的完整内容。
-pub fn compute_edited_content(
-    editor: &dyn FileEditor,
-    tag: &str,
-    config_file: &str,
-) -> Result<(String, String)> {
-    // tag 可能带 v 前缀，配置文件里的版本号不带
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    let content = std::fs::read_to_string(config_file).map_err(|e| ReleaseError::ReadFile {
-        path: config_file.to_string(),
-        source: e,
-    })?;
-
-    let edited =
-        editor
-            .edit(&content, version)
-            .map_err(|source| super::EditorError::ConfigFile {
-                path: config_file.to_owned(),
-                source: Box::new(source),
-            })?;
-
-    Ok((content, edited))
-}
-
-/// 读取某个配置文件里当前的版本号字符串（原文切片，未做规范化）。
-pub fn read_file_version(editor: &dyn FileEditor, config_file: &str) -> Result<String> {
-    let content = std::fs::read_to_string(config_file).map_err(|e| ReleaseError::ReadFile {
-        path: config_file.to_string(),
-        source: e,
-    })?;
-    let version = editor
-        .find_version(&content)
-        .and_then(|pos| content.get(pos))
-        .ok_or_else(|| ReleaseError::VersionFieldNotFound {
-            path: config_file.to_string(),
-        })?;
-    Ok(version.to_owned())
-}
-
-/// 没有标签时优先采用项目版本，避免旧平台模板里的 1.0 盖过 CMake 的 0.x.y。
-pub fn extract_fallback_version(
-    registry: &EditorRegistry,
-    config_files: &[String],
-) -> Option<String> {
-    use super::Version;
-
-    let mut best: Option<(bool, Version)> = None;
-    for file_path in config_files {
-        let editor = registry.detect_editor(Path::new(file_path))?;
-        let Ok(mut value) = read_file_version(editor, file_path) else {
-            continue;
-        };
-        if editor.is_platform_config() {
-            match value.matches('.').count() {
-                0 => value.push_str(".0.0"),
-                1 => value.push_str(".0"),
-                _ => {}
-            }
-        }
-        if let Ok(version) = Version::parse(&value) {
-            best = best.max(Some((!editor.is_platform_config(), version)));
-        }
-    }
-    best.map(|(_, v)| v.to_string())
 }
 
 /// 从 Cargo.toml 的 [package] 段读取包名，供 cargo update --package 使用。

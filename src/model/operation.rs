@@ -28,6 +28,13 @@ impl ShellOperation {
 /// 文件级改动，写文件走备份式改写，复制目录用于 fork 模板
 #[derive(Debug, Clone)]
 pub enum EditOperation {
+    /// 发布时核对探测到的原文，None 只允许新建。
+    WriteVersion {
+        path: String,
+        original: Option<String>,
+        content: String,
+        description: String,
+    },
     WriteFile {
         path: String,
         content: String,
@@ -43,7 +50,8 @@ pub enum EditOperation {
 impl EditOperation {
     pub fn description(&self) -> String {
         match self {
-            EditOperation::WriteFile { description, .. } => description.clone(),
+            EditOperation::WriteVersion { description, .. }
+            | EditOperation::WriteFile { description, .. } => description.clone(),
             EditOperation::CopyDir { description, .. } => description.clone(),
         }
     }

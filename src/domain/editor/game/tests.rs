@@ -169,10 +169,7 @@ fn cocos_discovery_prefers_the_project_version_and_skips_generated_inputs() {
         "android { defaultConfig { versionName '1.0'; versionCode 1 } }",
     );
     let files = resolve_config_files(&registry, root, &[]).unwrap();
-    assert_eq!(
-        extract_fallback_version(&registry, &files).as_deref(),
-        Some("1.0.0")
-    );
+    assert_eq!(extract_fallback_version(&files).as_deref(), Some("1.0.0"));
     write(
         "CMakeLists.txt",
         "project(app VERSION 0.2.1)\nset(APP_VERSION_CODE 6)",
@@ -190,10 +187,7 @@ fn cocos_discovery_prefers_the_project_version_and_skips_generated_inputs() {
         ["CMakeLists.txt", gradle, plist]
     );
     let files = resolve_config_files(&registry, root, &[]).unwrap();
-    assert_eq!(
-        extract_fallback_version(&registry, &files).as_deref(),
-        Some("0.2.1")
-    );
+    assert_eq!(extract_fallback_version(&files).as_deref(), Some("0.2.1"));
 
     write(
         gradle,

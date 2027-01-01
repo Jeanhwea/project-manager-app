@@ -5,8 +5,8 @@
 
 use crate::commands::Command;
 use crate::domain::editor::{
-    BumpType, EditorRegistry, add_lockfile_operations, compute_edited_content,
-    detect_config_files, extract_fallback_version, read_file_version, resolve_config_files,
+    BumpType, EditorError, EditorRegistry, ReleaseFile, add_lockfile_operations,
+    check_release_path, detect_config_files, extract_fallback_version, resolve_config_files,
 };
 use crate::domain::git::GitOperation;
 use crate::domain::git::{
@@ -16,7 +16,7 @@ use crate::domain::project_config;
 use crate::engine::plan;
 use crate::error::{AppError, Result};
 use crate::model::git::GitContext;
-use crate::model::operation::EditOperation;
+use crate::model::operation::{EditOperation, Operation};
 use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase, Step};
 use crate::model::project_config::ProjectConfig;
 use crate::utils::output;
@@ -32,8 +32,9 @@ use std::path::PathBuf;
   pma release minor package.json --dry-run   # 次版本，如 1.2.3 → 1.3.0
 
 根项目没有静态版本时，自动查找 Git 仓库中的子项目清单。
-子项目版本不一致时，请用 .pma.json 或文件参数指定发布范围。
-自动识别 Cocos、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
+自动探测的项目版本不一致时，请用 .pma.json 或文件参数指定发布范围。
+自动识别 Cocos2d-x、Android、iOS、macOS、Unity 和 Godot 配置中的固定版本号。
+Cocos Creator 首次发布可补齐 package.json 顶层 version，保留 creator.version。
 构建号随版本递增，变量和模板由原构建系统处理。")]
 pub struct ReleaseArgs {
     #[arg(
@@ -86,8 +87,9 @@ pub(crate) struct ReleaseContext {
     git_ctx: GitContext,
     /// 基准版本、目标版本、提交信息等发布前置计算结果
     state: ReleaseGitState,
-    /// 本次要改写的版本文件（绝对路径、正斜杠分隔）
-    config_files: Vec<String>,
+    /// 本次发布选中的文件及原文
+    config_files: Vec<ReleaseFile>,
+    selection: &'static str,
     /// 改文件时需要按路径查编辑器，故把注册表一并带上给 plan 阶段用
     registry: EditorRegistry,
 }
@@ -104,7 +106,7 @@ impl Command for ReleaseArgs {
         };
 
         let cli_files = if self.files.is_empty() {
-            project_config::load(&work_dir)
+            project_config::load(&work_dir)?
                 .map(|c| c.files)
                 .unwrap_or_default()
         } else {
@@ -114,7 +116,14 @@ impl Command for ReleaseArgs {
         let git_ctx = collect_context(&work_dir)?;
         let registry = EditorRegistry::default_with_editors();
         let config_files = resolve_config_files(&registry, &work_dir, &cli_files)?;
-        let fallback_version = extract_fallback_version(&registry, &config_files);
+        let fallback_version = extract_fallback_version(&config_files);
+        let selection = if !self.files.is_empty() {
+            "命令行"
+        } else if !cli_files.is_empty() {
+            ".pma.json"
+        } else {
+            "自动探测"
+        };
 
         let state = validate_git_state(
             &work_dir,
@@ -131,6 +140,7 @@ impl Command for ReleaseArgs {
             git_ctx,
             state,
             config_files,
+            selection,
             registry,
         })
     }
@@ -176,7 +186,7 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
         output::message(&content);
         return Ok(());
     }
-    std::fs::write(&target, content)?;
+    crate::domain::editor::write_version(&target.to_string_lossy(), None, &content)?;
 
     output::item("已创建", &target.display().to_string());
     if detected.is_empty() {
@@ -193,13 +203,29 @@ fn build_execution_plan(args: &ReleaseArgs, ctx: &ReleaseContext) -> Result<Exec
     let mut plan = ExecutionPlan::new();
     add_release_metadata(&mut plan, args, &ctx.state);
 
+    plan.add_message(DisplayMessage::Item {
+        label: "文件来源".into(),
+        value: ctx.selection.into(),
+    });
     let edit_phase = build_edit_phase(ctx)?;
-    // 有没有文件真的被改写决定要不要 commit：Phase 里只剩说明消息说明版本号已是目标值
-    let has_changes = edit_phase
-        .steps()
+    let has_changes = edit_phase.operation_count() != 0;
+    let mut paths: std::collections::HashSet<_> = ctx
+        .config_files
         .iter()
-        .any(|step| matches!(step, Step::Op(_)));
-
+        .map(|file| file.path.as_str())
+        .collect();
+    for step in edit_phase.steps() {
+        // 锁文件和新建的 version.txt 没有经过清单探测，必须单独校验。
+        if let Step::Op(Operation::Git(GitOperation::Add { path, .. })) = step
+            && paths.insert(path.as_str())
+        {
+            check_release_path(&ctx.work_dir, Path::new(path))?;
+        }
+    }
+    if ctx.git_ctx.has_uncommitted_changes {
+        let paths: Vec<_> = paths.into_iter().collect();
+        crate::domain::git::release::check_pending_changes(&ctx.work_dir, &paths)?;
+    }
     if !edit_phase.is_empty() {
         plan.add_phase(edit_phase);
     }
@@ -246,7 +272,8 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
             .join("version.txt")
             .to_string_lossy()
             .replace('\\', "/");
-        edit_phase.add(EditOperation::WriteFile {
+        edit_phase.add(EditOperation::WriteVersion {
+            original: None,
             description: format!("create {path}"),
             path: path.clone(),
             content: format!("{}\n", state.new_tag.trim_start_matches('v')),
@@ -258,40 +285,58 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
     }
 
     let mut changed_files = Vec::new();
-    for file_path in &ctx.config_files {
+    for file in &ctx.config_files {
+        let file_path = &file.path;
         let editor = registry
             .detect_editor(Path::new(file_path))
             .ok_or_else(|| ReleaseError::UnknownFileType {
                 path: file_path.clone(),
             })?;
 
-        let (original, edited) = compute_edited_content(editor, &state.new_tag, file_path)?;
-
-        // 文件与 tag 不一致时仍以 tag 为准，否则同一 tag 会被反复改写成不同内容
-        if let Ok(file_ver) = read_file_version(editor, file_path) {
-            let git_ver = state.current_tag.trim_start_matches('v');
-            if file_ver != git_ver {
-                edit_phase.add_message(DisplayMessage::Warning {
-                    msg: format!(
-                        "文件版本 {} 与 git tag {} 不一致，以 git tag 为准",
-                        file_ver, git_ver
-                    ),
-                });
-            }
+        let original = &file.content;
+        let edited = editor
+            .edit(original, state.new_tag.trim_start_matches('v'))
+            .map_err(|source| EditorError::ConfigFile {
+                path: file_path.clone(),
+                source: Box::new(source),
+            })?;
+        let relative = Path::new(file_path)
+            .strip_prefix(&ctx.work_dir)
+            .unwrap_or(Path::new(file_path));
+        edit_phase.add_message(DisplayMessage::Detail {
+            label: relative.display().to_string(),
+            value: format!(
+                "{} · {}",
+                file.kind,
+                file.version.as_deref().unwrap_or("首次补齐")
+            ),
+        });
+        let baseline = state.current_tag.trim_start_matches('v');
+        if let Some(version) = &file.version
+            && version != baseline
+        {
+            edit_phase.add_message(DisplayMessage::Warning {
+                msg: format!(
+                    "{} 的版本 {version} 与发布基准 {baseline} 不一致",
+                    relative.display()
+                ),
+            });
         }
 
         // 版本号已经是目标值时没有可写的内容，跳过本文件（也就不产生 Op，见 has_changes）
-        if original == edited {
+        if original == &edited {
             continue;
         }
 
-        edit_phase.add(EditOperation::WriteFile {
+        let diffs = compute_line_diff(&relative.to_string_lossy(), original, &edited);
+        edit_phase.add(EditOperation::WriteVersion {
+            original: Some(original.clone()),
             path: file_path.clone(),
-            content: edited.clone(),
+            content: edited,
             description: format!("edit {}", file_path),
         });
 
-        if let Some(diff) = compute_line_diff(file_path, &original, &edited) {
+        for diff in diffs {
             edit_phase.add_message(diff);
         }
         changed_files.push(file_path.as_str());
@@ -309,33 +354,50 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
     Ok(edit_phase)
 }
 
-fn compute_line_diff(file_path: &str, original: &str, edited: &str) -> Option<DisplayMessage> {
-    let old_lines: Vec<&str> = original.lines().collect();
-    let new_lines: Vec<&str> = edited.lines().collect();
-
-    // 按下标逐行比对（不是真正的 diff 算法）：版本号改一行时足够直观，
-    // 一旦发生增删行，后面的行会整体错位、表现为变更行偏多；仅供预览，不参与改写
-    let changed_lines: Vec<(String, String)> = old_lines
-        .iter()
-        .zip(new_lines.iter())
-        .filter(|(old, new)| old != new)
-        .map(|(old, new)| (old.to_string(), new.to_string()))
-        .collect();
-
-    if changed_lines.is_empty() {
-        return None;
+// 版本替换不改变行数，按连续的改动行分段，预览中保留真实行号。
+fn compute_line_diff(file: &str, original: &str, edited: &str) -> Vec<DisplayMessage> {
+    let old: Vec<_> = original.lines().collect();
+    let new: Vec<_> = edited.lines().collect();
+    let hunk = |start: usize, before: &[&str], after: &[&str]| DisplayMessage::Diff {
+        file: file.to_owned(),
+        old_start: start + usize::from(!before.is_empty()),
+        new_start: start + usize::from(!after.is_empty()),
+        old_lines: before.iter().map(|s| s.to_string()).collect(),
+        new_lines: after.iter().map(|s| s.to_string()).collect(),
+        old_count: before.len(),
+        new_count: after.len(),
+    };
+    if old.len() != new.len() {
+        // 首次新增版本字段时只展示插入部分，后续行不参与差异。
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let before = &old[prefix..];
+        let after = &new[prefix..];
+        let suffix = before
+            .iter()
+            .rev()
+            .zip(after.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        return vec![hunk(
+            prefix,
+            &before[..before.len() - suffix],
+            &after[..after.len() - suffix],
+        )];
     }
-
-    let count = changed_lines.len();
-    Some(DisplayMessage::Diff {
-        file: file_path.to_string(),
-        old_start: 1,
-        new_start: 1,
-        old_lines: changed_lines.iter().map(|(old, _)| old.clone()).collect(),
-        new_lines: changed_lines.iter().map(|(_, new)| new.clone()).collect(),
-        old_count: count,
-        new_count: count,
-    })
+    let mut diffs = Vec::new();
+    let mut line = 0;
+    while line < old.len() {
+        if old[line] == new[line] {
+            line += 1;
+            continue;
+        }
+        let start = line;
+        while line < old.len() && old[line] != new[line] {
+            line += 1;
+        }
+        diffs.push(hunk(start, &old[start..line], &new[start..line]));
+    }
+    diffs
 }
 
 fn build_git_phase(

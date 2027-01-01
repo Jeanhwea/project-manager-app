@@ -23,6 +23,37 @@ fn json_selects_the_exact_path_even_when_versions_repeat() {
 }
 
 #[test]
+fn creator_insertion_preserves_json_and_requires_a_missing_game_version() {
+    let metadata = r#""uuid":"game","creator":{"version":"3.8.8"}"#;
+    let named = format!(r#"{{"meta":{{"name":"other"}},{metadata},"name":"赛车\"A\""}}"#);
+    check_edit(
+        "package.json",
+        &named,
+        &format!(r#"{},"version":"10.0.0"}}"#, &named[..named.len() - 1]),
+    );
+    check_edit(
+        "package.json",
+        &format!("{{{metadata}}}"),
+        &format!(r#"{{"version":"10.0.0",{metadata}}}"#),
+    );
+    check_edit(
+        "package.json",
+        &format!("  {{\r\n\t{metadata}\r\n}}\r\n"),
+        &format!("  {{\r\n\t\"version\": \"10.0.0\",\r\n\t{metadata}\r\n}}\r\n"),
+    );
+    let editor = package_json::PackageJsonEditor;
+    for source in [
+        r#"{"private":true,"workspaces":["packages/*"]}"#,
+        r#"{"creator":{"version":"3.8.8"}}"#,
+        r#"{"uuid":"game","creator":{"version":"latest"}}"#,
+        r#"{"uuid":"game","creator":{"version":"3.8.8"},"version":null}"#,
+        r#"{"uuid":"game","creator":{"version":"3.8.8"},"version":"${VERSION}"}"#,
+    ] {
+        assert!(editor.edit(source, "1.0.0").is_err(), "{source}");
+    }
+}
+
+#[test]
 fn toml_does_not_touch_comments_similar_keys_or_inline_dependencies() {
     for (file, table) in [
         ("Cargo.toml", "package"),
@@ -253,4 +284,16 @@ fn static_fields_keep_comments_examples_and_nested_resource_versions() {
     ] {
         check_edit(file, source, &source.replace("1.0.0", "10.0.0"));
     }
+}
+
+#[test]
+fn changed_or_unexpected_files_survive_stale_release_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("version.txt");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "manual").unwrap();
+    assert!(write_version(path, Some("1.0.0"), "1.0.1").is_err());
+    assert!(write_version(path, None, "1.0.1").is_err());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "manual");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

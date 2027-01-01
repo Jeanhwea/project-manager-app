@@ -286,6 +286,14 @@ fn execute_shell(op: &ShellOperation, timeout: Option<Duration>) -> Result<()> {
 
 fn execute_edit(op: &EditOperation) -> Result<()> {
     match op {
+        EditOperation::WriteVersion {
+            path,
+            original,
+            content,
+            ..
+        } => {
+            crate::domain::editor::write_version(path, original.as_deref(), content)?;
+        }
         EditOperation::WriteFile { path, content, .. } => {
             crate::domain::editor::write_with_backup(path, content)?;
         }

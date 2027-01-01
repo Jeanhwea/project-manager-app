@@ -28,6 +28,50 @@ fn repository(files: &[(&str, &str)]) -> TempDir {
 }
 
 #[test]
+fn cocos_creator_initializes_and_bumps_only_the_game_version() {
+    let package = r#"{
+  "name": "tap-tap-car-ts",
+  "uuid": "710c9a29-2ad5-49da-af36-572ab8dc2c5a",
+  "creator": {
+    "version": "3.8.8"
+  }
+}
+"#;
+    let temp = repository(&[
+        ("package.json", package),
+        (
+            "settings/v2/packages/project.json",
+            r#"{"__version__":"1.0.6"}"#,
+        ),
+        ("extensions/tool/package.json", r#"{"version":"9.0.0"}"#),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["re", "--init", "--dry-run"]);
+    let config: serde_json::Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(config["files"], serde_json::json!(["package.json"]));
+    let preview = run(root, PMA, &["re", "minor", "--dry-run"]);
+    assert!(preview.contains(r#"+  "version": "0.1.0","#), "{preview}");
+    assert!(!preview.contains("3.8.8"));
+    assert!(
+        preview.contains("Cocos Creator") && preview.contains("@@ -2,0 +3,1 @@"),
+        "{preview}"
+    );
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+
+    run(root, PMA, &["re", "minor", "--skip-push"]);
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.0");
+    assert_eq!(git(root, &["diff", "--name-only", "HEAD~"]), "package.json");
+    assert!(!root.join("version.txt").exists());
+    git(root, &["commit", "--allow-empty", "-m", "next"]);
+    run(root, PMA, &["re", "patch", "--skip-push"]);
+    assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.1");
+    assert_eq!(
+        fs::read_to_string(root.join("package.json")).unwrap(),
+        package.replace("  \"uuid\"", "  \"version\": \"0.1.1\",\n  \"uuid\"")
+    );
+}
+
+#[test]
 fn apps_discovery_and_release_use_the_same_static_manifests() {
     let cargo = "[package]\nname = 'demo'\nversion = '0.1.5'\n[dependencies]\nlib = '0.1.5'\n";
     let package = r#"{"version":"0.1.5","dependencies":{"lib":"0.1.5"}}"#;
@@ -557,5 +601,176 @@ fn shared_locks_require_a_workspace_inside_the_selected_root() {
         local.contains("v1.2.4") && !local.contains("package-lock.json"),
         "{local}"
     );
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn root_manifests_require_consensus_but_explicit_selection_stays_local() {
+    let temp = repository(&[
+        ("package.json", r#"{"version":"2.0.0"}"#),
+        ("src-tauri/tauri.conf.json", r#"{"version":"1.2.3"}"#),
+        (
+            "src-tauri/Cargo.toml",
+            "[package]\nname='demo'\nversion='1.2.3'\n",
+        ),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["re", "--init", "--dry-run"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&init).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    for flag in ["--dry-run", "--skip-push"] {
+        assert_rejected_without_changes(root, &["re", flag], ".pma.json");
+    }
+    let preview = run(root, PMA, &["re", "patch", "package.json", "--dry-run"]);
+    assert!(
+        preview.contains("Tauri") && preview.contains("顶层 version"),
+        "{preview}"
+    );
+    run(root, PMA, &["re", "patch", "package.json", "--skip-push"]);
+    assert_eq!(git(root, &["diff", "--name-only", "HEAD~"]), "package.json");
+}
+
+#[test]
+fn python_package_name_scopes_source_discovery_and_preserves_version_prefix() {
+    let module = "# 示例\r\n__version__ = 'v1.2.3'  # 保留\r\n";
+    let temp = repository(&[
+        (
+            "pyproject.toml",
+            "[project]\nname='my-tool'\nversion='1.2.3'\n",
+        ),
+        ("src/my_tool/__init__.py", module),
+        ("src/my_tool/version.py", "from . import __version__\n"),
+        ("examples/__version__.py", module),
+        ("src/other/__init__.py", module),
+    ]);
+    let root = temp.path();
+    let init = run(root, PMA, &["re", "--init", "--dry-run"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&init).unwrap()["files"],
+        serde_json::json!(["pyproject.toml", "src/my_tool/__init__.py"])
+    );
+    run(root, PMA, &["re", "--skip-push"]);
+    assert_eq!(
+        fs::read_to_string(root.join("src/my_tool/__init__.py")).unwrap(),
+        module.replace("1.2.3", "1.2.4")
+    );
+    assert_eq!(
+        git(root, &["diff", "--name-only", "HEAD~"]),
+        "pyproject.toml\nsrc/my_tool/__init__.py"
+    );
+}
+
+#[test]
+fn invalid_config_does_not_expand_the_release_or_escape_no_root() {
+    let temp = repository(&[
+        (".pma.json", "{broken"),
+        ("version.txt", "1.0.0"),
+        ("module/package.json", r#"{"version":"2.0.0"}"#),
+    ]);
+    let root = temp.path();
+    assert_rejected_without_changes(root, &["re", "--skip-push"], ".pma.json");
+    assert_rejected_without_changes(
+        &root.join("module"),
+        &["re", "patch", "../version.txt", "--no-root", "--skip-push"],
+        "version.txt",
+    );
+}
+
+#[test]
+fn existing_changes_are_not_included_in_a_release_commit() {
+    let temp = repository(&[("version.txt", "1.0.0"), ("notes", "original")]);
+    let root = temp.path();
+    fs::write(root.join("notes"), "pending").unwrap();
+    git(root, &["add", "notes"]);
+    let result = invoke(root, PMA, &["re", "--skip-push"]);
+    assert!(!result.status.success());
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "notes");
+    assert_eq!(
+        fs::read_to_string(root.join("version.txt")).unwrap(),
+        "1.0.0"
+    );
+    git(root, &["commit", "-m", "notes"]);
+    fs::write(root.join("version.txt"), "1.0.1").unwrap();
+    let result = invoke(root, PMA, &["re", "--skip-push"]);
+    assert!(!result.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("version.txt")).unwrap(),
+        "1.0.1"
+    );
+    assert!(git(root, &["tag"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn ignored_and_linked_inputs_are_excluded_and_permissions_survive() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = repository(&[
+        (".gitignore", "app.json\n"),
+        ("package.json", r#"{"version":"1.2.3"}"#),
+        ("package.json.tmp", "private"),
+        ("example", "1.2.3"),
+    ]);
+    let root = temp.path();
+    symlink("example", root.join("version")).unwrap();
+    fs::write(root.join("app.json"), r#"{"expo":{"version":"1.2.3"}}"#).unwrap();
+    fs::set_permissions(root.join("package.json"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "link"]);
+    let init = run(root, PMA, &["re", "--init", "--dry-run"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&init).unwrap()["files"],
+        serde_json::json!(["package.json"])
+    );
+    assert_rejected_without_changes(root, &["re", "patch", "version", "--skip-push"], "version");
+    run(root, PMA, &["re", "--skip-push"]);
+    assert_eq!(
+        fs::metadata(root.join("package.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("package.json.tmp")).unwrap(),
+        "private"
+    );
+    assert!(root.join("version").is_symlink());
+    assert_eq!(git(root, &["diff", "--name-only", "HEAD~"]), "package.json");
+}
+
+#[test]
+fn creator_native_template_does_not_set_the_initial_game_version() {
+    let temp = repository(&[
+        (
+            "package.json",
+            r#"{"name":"game","uuid":"id","creator":{"version":"3.8.8"}}"#,
+        ),
+        (
+            "settings/v2/packages/project.json",
+            r#"{"__version__":"1.0.6"}"#,
+        ),
+        (
+            "native/engine/android/app/build.gradle.kts",
+            "android { defaultConfig {\nversionName = \"9.0\"\nminSdk = 26\nversionCode = 7\n} }\n",
+        ),
+    ]);
+    let root = temp.path();
+    let preview = run(root, PMA, &["re", "minor", "--dry-run"]);
+    for item in [
+        "Cocos Creator",
+        "v0.1.0",
+        "Android 构建号 7",
+        "@@ -2,1 +2,1 @@",
+        "@@ -4,1 +4,1 @@",
+    ] {
+        assert!(preview.contains(item), "{preview}");
+    }
+    assert!(!preview.contains("minSdk"));
     assert!(git(root, &["status", "--porcelain"]).is_empty());
 }

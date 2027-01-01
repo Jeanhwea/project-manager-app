@@ -91,6 +91,10 @@
 预览和正式发布共用同一套检查。pma 会重新解析改写结果，核对版本与构建号，并逐字节比对其余内容，包括空格、注释和换行。
 例如 =pom.xml= 只修改 =project/version= ，保留父项目和依赖的版本。任一选中文件校验失败时，整次发布在写入前停止。锁文件仍由对应的包管理器维护。
 
+预览会列出文件来源、识别到的项目类型、版本字段和静态构建号。差异按文件实际行号分段显示。已有 =v= 前缀、缩进、换行、文件权限会保留。
+若 =.pma.json= 无法读取或解析，发版会停止。已有暂存改动、选中的受 Git 跟踪文件有未提交改动时，请先处理。其他文件的未暂存改动可以保留。
+每个版本文件都在替换前复查原文，使用同目录独立临时文件写入。各文件、包管理器和 Git 操作独立执行，执行中断后请用 =git status= 和 =git diff= 核对现场。
+
 ** 多项目仓库
 
 先在仓库根目录核对探测结果和本次发布范围。两条命令都不会改写文件。
@@ -114,7 +118,21 @@
 子项目探测包括 Git 跟踪的文件和未忽略的新文件，跳过隐藏目录、=vendor=、仓库配置的 =skip_dirs=、嵌套仓库以及有独立 =.pma.json= 的目录。
 清单中继承的版本、指向其他文件的引用和动态计算的版本由原构建系统处理。普通版本文本、源码和平台模板只按根项目的候选路径探测。
 
-子项目版本一致时可以直接预览统一升级。版本不一致时，自动发布会列出冲突并停止。用 =pma release --init= 生成清单后，保留需要同步的文件，或直接指定路径。一次发布使用同一个 Git 标签。
+自动发布会核对根项目或子项目中各份项目清单的版本。纯数字版本 =1.2= 和 =1.2.0= 等价，CMake 等仅支持数字的文件只对照主版本、次版本和补丁版本。有项目版本时，独立的 Android 和 Apple 模板跟随项目同步。仅有平台版本时也要核对它们是否一致。
+版本冲突时会列出文件和版本并停止。用 =pma release --init= 生成清单后，请检查并保留需要同步的文件，或直接指定路径。显式选择视为确认一起升级，一次发布使用同一个 Git 标签。
+
+** 如何判断项目和文件
+
+标志文件用于判断项目类型。进入发布清单还需要路径和字段都匹配，自动发现跳过 Git 忽略的未跟踪文件、符号链接、独立仓库与有自己 =.pma.json= 的子目录。显式指定的文件也必须在本次项目目录内，不能跨越符号链接或嵌套仓库。
+
+| 项目 | 联合判断的依据 | 改动范围 |
+|------+----------------+----------|
+| Cocos Creator | =package.json= 的 =uuid=、=creator.version= 和可选的 Creator 工程配置 | 只管理顶层 =version= ，缺失时填在 =name= 后。工程设置中的 =__version__= 保持原样 |
+| Cocos2d-x | =CMakeLists.txt=、=cocos2d/= 和 =proj.android/= 或 =proj.ios_mac/= | 只改 CMake 和各平台自行声明的静态版本及构建号 |
+| Tauri | 前端 =package.json=、=src-tauri/Cargo.toml= 和 =tauri.conf.json= | 分别解析静态字段，保留指向其他文件的版本引用 |
+| Expo | =package.json= 的 Expo 依赖和 =app.json= | 各自的顶层 =version= 与 =expo.version= ，跳过脚本和动态配置 |
+| Python | =pyproject.toml= 的项目名或 Poetry 包名 | 将连字符转为下划线，在同名包和 =src/= 下的同名包中查找静态 =__version__= ，跳过其他包 |
+| Xcode | 常见工程路径下的 =*.xcodeproj/project.pbxproj= | 只同步版本一致的配置，保留变量 |
 
 所有版本文件写入后，pma 才让包管理器刷新已有的锁文件。子项目没有独立锁文件时，向上查找 Cargo、JavaScript 或 uv 工作区的声明，最多查到本次项目根目录。同一份锁文件只处理一次。
 
@@ -134,6 +152,7 @@
 | 平台或引擎 | 常见入口                                  | 版本和构建号                                           |
 |------------+-------------------------------------------+--------------------------------------------------------|
 | Cocos2d-x  | =CMakeLists.txt=                          | =project(... VERSION ...)= 和数字型 =APP_VERSION_CODE= |
+| Cocos Creator | =package.json=                         | 顶层 =version= 管理游戏版本，保留编辑器版本 =creator.version= |
 | Android    | =proj.android/app/build.gradle= 或 =app/build.gradle.kts= | =defaultConfig= 内的 =versionName= 和 =versionCode= |
 | Android    | =gradle.properties= 或 =version.properties= | =VERSION_NAME= 和 =VERSION_CODE=                     |
 | Android    | =AndroidManifest.xml=                     | 根元素的 =android:versionName= 和 =android:versionCode= |
@@ -146,6 +165,7 @@
 CMake、Apple 和 Unity 的版本字段只写三段数字，预发布后缀保留在 Git 标签中。
 没有 Git 标签时优先采用项目版本，避免旧的平台模板版本影响计算。
 
+- =tap-tap-car-ts= 的 =package.json= 有 =uuid= 和 =creator.version= 。缺少顶层 =version= 时，pma 会在首次发布时补上该字段，保留编辑器版本 =3.8.8= 。没有 Git 标签和其他版本来源时，从 =0.0.0= 起步，运行 =pma re minor --dry-run= 可预览 =0.1.0= ，运行 =pma re minor --skip-push= 可在本地提交并打标签 =v0.1.0= 。
 - =tap-tap-car= 的 APK 读取 CMake 的 =APP_VERSION_CODE= 。例如从 =0.2.1= 升到 =0.2.2= 时，构建号从 6 升到 7，独立的 Gradle 和 Apple 配置也会更新。
 - =my-tennis-balls= 只需更新根目录 =CMakeLists.txt= 。原有 CMake 脚本根据 =0.9.7= 生成构建号 9007，pma 保留 Gradle 变量和 plist 模板。
 
@@ -174,7 +194,7 @@ CMake、Apple 和 Unity 的版本字段只写三段数字，预发布后缀保�
 | Cargo             | =Cargo.toml=, =src-tauri/Cargo.toml=                                       |
 | Maven             | =pom.xml=                                                                  |
 | Python 项目       | =pyproject.toml=                                                           |
-| Python 版本模块   | =__init__.py=, =version.py=, =__version__.py=, ={}/__version__.py=          |
+| Python 版本模块   | 根目录和已识别的包目录中的 =__init__.py=, =version.py=, =__version__.py= 。没有可用包名时还查找 ={}/__version__.py= |
 | 纯文本            | =version=, =version.txt=                                                   |
 | Node.js           | =package.json=                                                             |
 | Tauri             | =tauri.conf.json=, =src-tauri/tauri.conf.json=                             |
