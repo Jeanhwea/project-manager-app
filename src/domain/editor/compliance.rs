@@ -25,6 +25,12 @@ fn json_selects_the_exact_path_even_when_versions_repeat() {
 #[test]
 fn creator_insertion_preserves_json_and_requires_a_missing_game_version() {
     let metadata = r#""uuid":"game","creator":{"version":"3.8.8"}"#;
+    let named = format!(r#"{{"meta":{{"name":"other"}},{metadata},"name":"赛车\"A\""}}"#);
+    check_edit(
+        "package.json",
+        &named,
+        &format!(r#"{},"version":"10.0.0"}}"#, &named[..named.len() - 1]),
+    );
     check_edit(
         "package.json",
         &format!("{{{metadata}}}"),

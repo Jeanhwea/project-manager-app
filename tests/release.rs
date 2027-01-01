@@ -63,7 +63,7 @@ fn cocos_creator_initializes_and_bumps_only_the_game_version() {
     assert_eq!(git(root, &["tag", "--points-at", "HEAD"]), "v0.1.1");
     assert_eq!(
         fs::read_to_string(root.join("package.json")).unwrap(),
-        package.replacen("{\n", "{\n  \"version\": \"0.1.1\",\n", 1)
+        package.replace("  \"uuid\"", "  \"version\": \"0.1.1\",\n  \"uuid\"")
     );
 }
 
