@@ -26,7 +26,7 @@ pub fn run_plan_with_deadline(
     report::plan(count, plan.dry_run());
     render_preamble(plan.messages(), count, plan.dry_run());
     if let Some(stages) = planned_stages(plan) {
-        output::indented(&format!("{count} 项操作 / {stages}"));
+        output::message(&format!("{count} 项操作 / {stages}"));
     }
     if plan.dry_run() {
         display_plan(plan, parent);
@@ -146,7 +146,7 @@ fn display_operation(op: &Operation, dry: bool) {
             original: Some(_), ..
         }) => return,
         Operation::Edit(_) | Operation::SelfUpdate(_) => {
-            output::indented(&op.description());
+            output::message(&op.description());
             return;
         }
     };
@@ -158,7 +158,7 @@ fn display_operation(op: &Operation, dry: bool) {
 }
 
 fn parallel_header(jobs: usize, total: usize) {
-    output::indented(&format!("并发 {jobs} / {total} 个任务"));
+    output::message(&format!("并发 {jobs} / {total} 个任务"));
 }
 
 // 任务内部串行，批次间等待所有已启动进程退出。失败不会启动下一批或依赖阶段。
@@ -348,7 +348,7 @@ fn render_message(msg: &DisplayMessage, preview: bool) {
             old_count,
             new_count,
         } => {
-            output::indented(&format!(
+            output::message(&format!(
                 "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
             ));
             for line in old_lines {

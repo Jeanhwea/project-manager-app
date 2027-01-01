@@ -71,8 +71,7 @@ fn render_error_chain<W: Write>(err: &AppError, w: &mut W) {
     while let Some(cause) = current {
         let _ = writeln!(
             w,
-            "{}caused by: {}",
-            utils::output::INDENT,
+            "caused by: {}",
             utils::command_line::redact(&cause.to_string())
         );
         current = cause.source();

@@ -103,7 +103,7 @@ fn print_overview(cmd: &impl MultiRepo, root: &Path, repos: &[RepoInfo], jobs: u
         title.push_str(&format!(" / 并发 {jobs}"));
     }
     output::heading(&title, cmd.is_preview());
-    output::indented(&output::clean_line(&crate::utils::path::format_path(root)));
+    output::message(&output::clean_line(&crate::utils::path::format_path(root)));
     for (index, repo) in repos.iter().enumerate() {
         output::repo_entry(index + 1, total, root, &repo.path);
     }

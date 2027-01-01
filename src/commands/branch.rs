@@ -103,7 +103,7 @@ fn add_remote_branch_deletion(
         });
     } else {
         phase.add_message(DisplayMessage::Skip {
-            msg: format!("  远端 {}/{} 不存在，跳过远端删除", ctx.remote_name, branch),
+            msg: format!("远端 {}/{} 不存在，跳过远端删除", ctx.remote_name, branch),
         });
     }
 }
@@ -368,7 +368,7 @@ impl MultiRepo for BranchListArgs {
                 });
             } else {
                 plan.add_message(DisplayMessage::Skip {
-                    msg: format!("  {}", branch.name),
+                    msg: branch.name.clone(),
                 });
             }
         }
@@ -631,21 +631,21 @@ impl MultiRepo for BranchCleanArgs {
         // A 类: 保护分支，显示已跳过
         for a in &ctx.protected_branches_to_skip {
             plan.add_message(DisplayMessage::Skip {
-                msg: format!("  [A 类 - 跳过] {}", a),
+                msg: format!("[A 类 - 跳过] {}", a),
             });
         }
         // 安全底线: 保护分支的跟踪引用即使远端已删除也保留
         for (rem, branch) in &ctx.protected_stale_refs {
             plan.add_message(DisplayMessage::Skip {
                 msg: format!(
-                    "  [A 类 - 跳过] {}/{} 远端已删除，保护分支跟踪引用仍保留",
+                    "[A 类 - 跳过] {}/{} 远端已删除，保护分支跟踪引用仍保留",
                     rem, branch
                 ),
             });
         }
         for name in &ctx.worktree_locked_branches {
             plan.add_message(DisplayMessage::Skip {
-                msg: format!("  [跳过] {} 已在其它 worktree 检出，无法删除", name),
+                msg: format!("[跳过] {} 已在其它 worktree 检出，无法删除", name),
             });
         }
 
@@ -660,7 +660,7 @@ impl MultiRepo for BranchCleanArgs {
                 .map(|(rem, bn)| format!("{}/{}", rem, bn))
                 .collect();
             let confirm_msg = format!(
-                "即将清理 {} 条 D 类（孤儿分支）\n  {}\n输入 y / yes 确认执行，输入其他任意内容取消: ",
+                "即将清理 {} 条 D 类（孤儿分支）\n{}\n输入 y / yes 确认执行，输入其他任意内容取消: ",
                 d_class_count,
                 d_names.join(", ")
             );
@@ -694,7 +694,7 @@ impl MultiRepo for BranchCleanArgs {
                 });
                 for b in unmerged {
                     plan.add_message(DisplayMessage::Skip {
-                        msg: format!("  [B 类 - 跳过] {}", b),
+                        msg: format!("[B 类 - 跳过] {}", b),
                     });
                 }
             }

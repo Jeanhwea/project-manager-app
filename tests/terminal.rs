@@ -30,7 +30,7 @@ fn fixture() -> tempfile::TempDir {
 fn sections(log: &str) -> (&str, &str) {
     assert!(
         !log.lines()
-            .any(|line| line.starts_with(['#', '`']) || line.starts_with("- ")),
+            .any(|line| line.starts_with('#') || line == "```text" || line.starts_with("- ")),
         "{log}"
     );
     assert!(!log.contains("命令 `pma") && !log.contains("\n\n"), "{log}");
@@ -102,6 +102,11 @@ fn plain_preview_real_commands_and_verbose_json() {
     for (log, marker) in [(&preview, "~~>"), (&actual, "==>")] {
         assert!(log.starts_with(&format!("{marker} 发布 ")), "{log}");
         assert!(log.contains(&format!("{marker} 2 提交与标签")), "{log}");
+    }
+    for log in [&preview, &actual] {
+        for prefix in ["分支 ", "文件来源 ", "4 项操作", "@@ ", "-", "+"] {
+            assert!(log.lines().any(|line| line.starts_with(prefix)), "{log}");
+        }
     }
     assert!(preview.contains("预览 4 项"));
     assert!(!preview.contains("成功 4"));
@@ -201,7 +206,7 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
         for index in 1..=2 {
             let name = plan
                 .lines()
-                .find_map(|line| line.strip_prefix(&format!("  {index} | ")))
+                .find_map(|line| line.strip_prefix(&format!("{index} | ")))
                 .unwrap();
             names.push(name);
             assert!(
@@ -248,7 +253,7 @@ fn branch_steps_use_their_repository_number_in_both_modes() {
         for index in 1..=2 {
             let entry = log
                 .lines()
-                .find_map(|line| line.strip_prefix(&format!("  {index} | ")))
+                .find_map(|line| line.strip_prefix(&format!("{index} | ")))
                 .unwrap();
             let title = format!("==> {index} | {entry}");
             let block = log
@@ -358,7 +363,7 @@ git show-ref --verify --quiet refs/tags/v1.2.4
             .collect();
         assert_eq!(lines.len(), 2, "{log}");
         assert!(
-            lines.iter().all(|l| l.contains(&format!("{id} | "))),
+            lines.iter().all(|l| l.starts_with(&format!("{id} | "))),
             "{log}"
         );
     }
@@ -510,5 +515,5 @@ fn failing_hook_preserves_literal_output_and_redacts_credentials() {
         "{summary}"
     );
     assert!(!text.contains("secret"));
-    assert!(summary.contains("  ```"), "{summary}");
+    assert!(summary.lines().any(|line| line == "```"), "{summary}");
 }

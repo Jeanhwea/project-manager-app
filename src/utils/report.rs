@@ -85,7 +85,7 @@ fn failure(title: &str, command: &str, reason: &str, hint: Option<&str>) {
         output::child_line(line);
     }
     if let Some(hint) = hint {
-        output::indented(&format!("恢复建议  {}", clean(hint)));
+        output::message(&format!("恢复建议  {}", clean(hint)));
     }
 }
 

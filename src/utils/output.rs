@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-/// 子进程输出和说明共用一级缩进。
-pub const INDENT: &str = "  ";
 const LABEL_WIDTH: usize = 8;
 /// 实际执行的命令和详细模式的查询共用同一标记。
 pub(super) const EXECUTE: &str = "==>";
@@ -129,10 +127,19 @@ pub struct TaskNumber {
 }
 
 impl TaskNumber {
-    /// 按本组总数右对齐序号。
+    /// 标记后的编号右对齐。
     pub(crate) fn aligned(self) -> String {
         format!(
             "{:>width$}",
+            self.index,
+            width = self.total.to_string().len()
+        )
+    }
+
+    // 行首编号从第一列开始，补空格到分隔符前。
+    fn row(self, text: &str) -> String {
+        format!(
+            "{:<width$} | {text}",
             self.index,
             width = self.total.to_string().len()
         )
@@ -169,7 +176,7 @@ pub fn clean_line(line: &str) -> String {
 
 /// 命令正常完成后输出子进程日志。
 pub fn child_line(line: &str) {
-    indented(&clean_line(line));
+    print_line(&clean_line(line));
 }
 
 /// 显式指定 sink 的输出通道。
@@ -221,16 +228,7 @@ fn print_line(line: &str) {
     let sink = current_sink();
     if let Some(number) = task_number() {
         for part in line.lines() {
-            let body = part.strip_prefix(INDENT).unwrap_or(part);
-            emit_line(
-                sink.as_ref(),
-                &format!(
-                    "{:width$} {} | {body}",
-                    "",
-                    number.aligned(),
-                    width = EXECUTE.len()
-                ),
-            );
+            emit_line(sink.as_ref(), &number.row(part));
         }
     } else {
         emit_line(sink.as_ref(), line);
@@ -253,16 +251,8 @@ fn repo_label(root: &Path, path: &Path) -> String {
 
 /// 仓库清单和执行分组使用相同的序号、宽度和相对路径。
 pub fn repo_entry(index: usize, total: usize, root: &Path, path: &Path) {
-    let index = TaskNumber { index, total }.aligned();
-    indented(&format!(
-        "{index} | {}",
-        clean_line(&repo_label(root, path))
-    ));
-}
-
-/// 输出一级明细，保留内容自身的空白。
-pub fn indented(text: &str) {
-    print_line(&format!("{INDENT}{text}"));
+    let number = TaskNumber { index, total };
+    print_line(&number.row(&clean_line(&repo_label(root, path))));
 }
 
 // 命令标记始终在第一列。任务编号跟在标记后，与子进程输出共用编号宽度。
@@ -305,11 +295,11 @@ pub fn skip(msg: &str) {
 }
 
 pub fn item(label: &str, value: &str) {
-    indented(&format!("{}  {}", pad_label(label).bold(), value));
+    print_line(&format!("{}  {}", pad_label(label).bold(), value));
 }
 
 pub fn detail(label: &str, value: &str) {
-    indented(&format!(
+    print_line(&format!(
         "{}  {}",
         pad_label(label),
         super::command_line::redact(value)
@@ -325,11 +315,11 @@ pub fn blank() {
 }
 
 pub fn removed_line(s: &str) {
-    indented(&format!("-{s}").red().to_string());
+    print_line(&format!("-{s}").red().to_string());
 }
 
 pub fn added_line(s: &str) {
-    indented(&format!("+{s}").green().to_string());
+    print_line(&format!("+{s}").green().to_string());
 }
 
 fn pad_label(label: &str) -> String {
@@ -446,7 +436,7 @@ mod tests {
                     group[0],
                     format!("{} {id} | git status", "==>".cyan().bold())
                 );
-                assert_eq!(group[1], format!("    {id} | output"));
+                assert_eq!(group[1], format!("{index:<width$} | output"));
                 assert_eq!(
                     group[2],
                     format!("{} {id} | git status", PREVIEW.magenta().bold())
@@ -460,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn child_output_and_repo_entries_use_one_indent() {
+    fn child_output_and_repo_entries_have_no_added_indent() {
         capture_start();
         child_line("Already up to date.");
         child_line("  original padding");
@@ -469,10 +459,10 @@ mod tests {
         assert_eq!(
             capture_finish(),
             [
-                "  Already up to date.",
-                "    original padding",
-                "   1 | api",
-                "  12 | tools",
+                "Already up to date.",
+                "  original padding",
+                "1  | api",
+                "12 | tools",
             ]
         );
     }
