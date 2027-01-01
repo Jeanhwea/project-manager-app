@@ -18,6 +18,12 @@ impl GitCommandRunner {
     /// 执行 git 命令并返回 trim 后的 stdout；`dir` 为 None 时在进程当前目录执行，
     /// 退出码非 0 时转成 [`GitError::CommandFailed`]
     pub fn run_local(&self, args: &[&str], dir: Option<&Path>) -> Result<String> {
+        crate::utils::command_line::git_query(args, dir);
+        self.run_captured(args, dir)
+    }
+
+    /// 计划中的操作已回显，避免详细模式再次打印。
+    pub(super) fn run_captured(&self, args: &[&str], dir: Option<&Path>) -> Result<String> {
         let mut ctx = ExecutionContext::new("git")
             .args(args.iter().copied())
             .output_mode(OutputMode::Capture);

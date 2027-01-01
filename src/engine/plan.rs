@@ -24,7 +24,7 @@ pub fn run_plan_with_deadline(
     if plan.dry_run() {
         // dry-run 不产生副作用，因此直接返回空结果，deadline 也一并忽略
         let count = plan.operation_count();
-        output::dry_run_header(&format!("将要执行的操作 ({} 条):", count));
+        output::dry_run_header(&format!("仅预览 / {} 项操作", count));
         display_plan(plan);
         return Ok(ExecutionResult::new());
     }
@@ -38,7 +38,7 @@ pub fn run_plan_with_deadline(
         if phase.is_empty() {
             continue;
         }
-        output::section(&format!("▸ {}", phase.label()));
+        output::section(phase.label());
 
         if !run_phase(phase, &runner, &mut result, deadline) {
             return Ok(result);
@@ -75,7 +75,87 @@ fn run_phase(
                     return false;
                 }
             }
+            Step::Parallel { jobs, tasks } => {
+                if !run_parallel(tasks, *jobs, runner, result, deadline) {
+                    return false;
+                }
+            }
             Step::Msg(msg) => render_message(msg),
+        }
+    }
+    true
+}
+
+fn display_operation(op: &Operation, dry: bool) {
+    let line = match op {
+        Operation::Git(git) => git.command_line(),
+        Operation::Shell(ShellOperation::Run {
+            program, args, dir, ..
+        }) => crate::utils::command_line::format(program, args, dir.as_deref()),
+        Operation::Edit(EditOperation::WriteVersion {
+            original: Some(_), ..
+        }) => return,
+        Operation::Edit(_) | Operation::SelfUpdate(_) => {
+            output::message(&format!("    {}", op.description()));
+            return;
+        }
+    };
+    if dry {
+        output::dry_command(&line);
+    } else {
+        output::command(&line);
+    }
+}
+
+fn parallel_header(jobs: usize, total: usize) {
+    output::message(&format!("    并发 {jobs} / {total} 个任务"));
+}
+
+// 任务内部串行，批次间等待所有已启动进程退出。失败不会启动下一批或依赖阶段。
+fn run_parallel(
+    tasks: &[Vec<Operation>],
+    jobs: usize,
+    runner: &GitCommandRunner,
+    result: &mut ExecutionResult,
+    deadline: Option<Instant>,
+) -> bool {
+    parallel_header(jobs, tasks.len());
+    for (batch, chunk) in tasks.chunks(jobs).enumerate() {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (offset, task) in chunk.iter().enumerate() {
+                let id = Some(output::TaskNumber {
+                    index: batch * jobs + offset + 1,
+                    total: tasks.len(),
+                });
+                let sink = output::current_sink();
+                workers.push(scope.spawn(move || {
+                    output::with_task(id, sink, || {
+                        let mut outcome = ExecutionResult::new();
+                        for op in task {
+                            let timeout =
+                                deadline.map(|end| end.saturating_duration_since(Instant::now()));
+                            if timeout == Some(Duration::ZERO) {
+                                outcome.add_error(OperationError::new("执行超时"));
+                                break;
+                            }
+                            if !run_op_step(op, runner, &mut outcome, false, timeout) {
+                                break;
+                            }
+                        }
+                        outcome
+                    })
+                }));
+            }
+            for worker in workers {
+                match worker.join() {
+                    Ok(outcome) => result.merge(outcome),
+                    Err(_) => result.add_error(OperationError::new("并发任务异常退出")),
+                }
+            }
+        });
+        if !result.is_success() {
+            return false;
         }
     }
     true
@@ -97,7 +177,7 @@ fn run_op_step(
         return true;
     }
 
-    output::command(&op.description());
+    display_operation(op, false);
     match execute_operation(op, runner, timeout) {
         Ok(()) => {
             result.add_executed();
@@ -164,10 +244,27 @@ pub fn display_plan(plan: &ExecutionPlan) {
         if phase.is_empty() {
             continue;
         }
-        output::section(&format!("▸ {}", phase.label()));
+        output::section(phase.label());
         for step in phase.steps() {
             match step {
-                Step::Op(op) => output::dry_command(&op.description()),
+                Step::Op(op) => display_operation(op, true),
+                Step::Parallel { jobs, tasks } => {
+                    parallel_header(*jobs, tasks.len());
+                    for (index, task) in tasks.iter().enumerate() {
+                        output::with_task(
+                            Some(output::TaskNumber {
+                                index: index + 1,
+                                total: tasks.len(),
+                            }),
+                            output::current_sink(),
+                            || {
+                                for op in task {
+                                    display_operation(op, true);
+                                }
+                            },
+                        );
+                    }
+                }
                 Step::Msg(msg) => render_message(msg),
             }
         }
@@ -189,7 +286,6 @@ pub fn render_message(msg: &DisplayMessage) {
         DisplayMessage::Item { label, value } => output::item(label, value),
         DisplayMessage::Detail { label, value } => output::detail(label, value),
         DisplayMessage::Diff {
-            file,
             old_start,
             new_start,
             old_lines,
@@ -197,12 +293,8 @@ pub fn render_message(msg: &DisplayMessage) {
             old_count,
             new_count,
         } => {
-            output::message(&format!("diff --git a/{} b/{}", file, file));
-            output::message(&format!("--- a/{}", file));
-            output::message(&format!("+++ b/{}", file));
             output::message(&format!(
-                "@@ -{},{} +{},{} @@",
-                old_start, old_count, new_start, new_count
+                "    @@ -{old_start},{old_count} +{new_start},{new_count} @@"
             ));
             for line in old_lines {
                 output::removed_line(line);

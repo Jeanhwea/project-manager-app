@@ -131,27 +131,6 @@ impl GitInvocation {
         }
     }
 
-    /// 渲染成给用户看的一行命令行（`git ...`）
-    fn display_command(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(self.args.len() + 1);
-        parts.push("git".to_string());
-        // 只给 commit -m 的消息加引号，避免含空格的 message 在预览里糊成一团
-        let quotes_message = self.args.first().map(String::as_str) == Some("commit");
-        let mut iter = self.args.iter().peekable();
-        while let Some(arg) = iter.next() {
-            if quotes_message
-                && arg == "-m"
-                && let Some(message) = iter.next()
-            {
-                parts.push("-m".to_string());
-                parts.push(format!("\"{}\"", message));
-            } else {
-                parts.push(arg.clone());
-            }
-        }
-        parts.join(" ")
-    }
-
     fn execute(
         &self,
         runner: &GitCommandRunner,
@@ -161,7 +140,7 @@ impl GitInvocation {
         if self.streaming {
             runner.run_streaming(&args, self.working_dir.as_path(), timeout)?;
         } else {
-            runner.run_local(&args, Some(self.working_dir.as_path()))?;
+            runner.run_captured(&args, Some(self.working_dir.as_path()))?;
         }
         Ok(())
     }
@@ -184,7 +163,11 @@ impl GitOperation {
                 &["clone", url, target_dir.to_str().unwrap_or(".")],
             ),
             GitOperation::Add { path, working_dir } => {
-                GitInvocation::local(working_dir.clone(), &["add", path])
+                if path == "." {
+                    GitInvocation::local(working_dir.clone(), &["add", path])
+                } else {
+                    GitInvocation::local(working_dir.clone(), &["add", "--", path])
+                }
             }
             GitOperation::Commit {
                 message,
@@ -292,7 +275,17 @@ impl GitOperation {
     /// dry-run 预览用的一行描述，形如 `[工作目录] git ...`
     pub fn description(&self) -> String {
         let inv = self.invocation();
-        format!("[{}] {}", inv.working_dir.display(), inv.display_command())
+        format!(
+            "[{}] {}",
+            inv.working_dir.display(),
+            crate::utils::command_line::format("git", &inv.args, None)
+        )
+    }
+
+    /// 终端命令和实际执行共用同一组参数与工作目录。
+    pub fn command_line(&self) -> String {
+        let inv = self.invocation();
+        crate::utils::command_line::format("git", &inv.args, Some(&inv.working_dir))
     }
 
     /// 真正执行这条命令；`timeout` 只对 streaming 类操作生效

@@ -1,6 +1,6 @@
 //! 语义化版本发布：`pma release patch|minor|major`，另外用 `--init` 生成/查看 `.pma.json`。
-//! 主线流程是「定位仓库根 → 由 tag（或文件版本）确定基准版本 → 算出新版本号 → 改写各版本文件
-//! → git add/commit → 打 tag → 推送到所有 remote」。
+//! 主线流程是「定位仓库根 -> 由 tag（或文件版本）确定基准版本 -> 算出新版本号 -> 改写各版本文件
+//! -> git add/commit -> 打 tag -> 推送到所有 remote」。
 //! 改动全部先攒成 ExecutionPlan，所以 `--dry-run` 能预览而不落盘，`--skip-push` 则停在本地。
 
 use crate::commands::Command;
@@ -13,10 +13,11 @@ use crate::domain::git::{
     ReleaseError, ReleaseGitState, collect_context, resolve_git_root, validate_git_state,
 };
 use crate::domain::project_config;
+use crate::domain::runner::pool::resolve_jobs;
 use crate::engine::plan;
 use crate::error::{AppError, Result};
 use crate::model::git::GitContext;
-use crate::model::operation::{EditOperation, Operation};
+use crate::model::operation::{EditOperation, Operation, ShellOperation};
 use crate::model::plan::{DisplayMessage, ExecutionPlan, ExecutionResult, Phase, Step};
 use crate::model::project_config::ProjectConfig;
 use crate::utils::output;
@@ -28,8 +29,9 @@ use std::path::PathBuf;
 #[command(after_help = "发布预览（在 master 分支的仓库根目录执行）
   pma release --init --dry-run               # 查看自动发现的文件清单
   pma release patch --dry-run                # 预览版本、构建号和锁文件操作
-  pma release patch Cargo.toml --dry-run     # 补丁版本，如 1.2.3 → 1.2.4
-  pma release minor package.json --dry-run   # 次版本，如 1.2.3 → 1.3.0
+  pma re -j 4 --dry-run                     # 查看并行任务和每一步命令
+  pma release patch Cargo.toml --dry-run     # 补丁版本，如 1.2.3 -> 1.2.4
+  pma release minor package.json --dry-run   # 次版本，如 1.2.3 -> 1.3.0
 
 根项目没有静态版本时，自动查找 Git 仓库中的子项目清单。
 自动探测的项目版本不一致时，请用 .pma.json 或文件参数指定发布范围。
@@ -63,6 +65,13 @@ pub struct ReleaseArgs {
     pub force: bool,
     #[arg(long, default_value = "false", help = "仅在本地提交和打标签，跳过推送")]
     pub skip_push: bool,
+    #[arg(
+        short,
+        long,
+        default_value_t = 4,
+        help = "独立锁文件或远端的并发上限，1 串行，0 按 CPU 线程数选择"
+    )]
+    pub jobs: usize,
     #[arg(
         long,
         default_value = "false",
@@ -151,7 +160,23 @@ impl Command for ReleaseArgs {
     }
 
     fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionResult> {
-        plan::run_plan(plan)
+        let result = plan::run_plan(plan)?;
+        if !result.is_success() {
+            for error in result.errors() {
+                if let Some(hint) = error.recovery_hint() {
+                    output::detail("恢复指引", hint);
+                }
+            }
+            return Err(AppError::ReleaseFailed {
+                operations: result
+                    .errors()
+                    .iter()
+                    .map(|e| e.description())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -201,68 +226,167 @@ fn init_project_config(args: &ReleaseArgs) -> Result<()> {
 
 fn build_execution_plan(args: &ReleaseArgs, ctx: &ReleaseContext) -> Result<ExecutionPlan> {
     let mut plan = ExecutionPlan::new();
-    add_release_metadata(&mut plan, args, &ctx.state);
-
+    let state = &ctx.state;
+    let name = ctx
+        .work_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    plan.add_message(DisplayMessage::Header {
+        title: format!("发布 {name}  {} -> {}", state.current_tag, state.new_tag),
+    });
+    plan.add_message(DisplayMessage::Item {
+        label: "分支".into(),
+        value: state.current_branch.clone(),
+    });
     plan.add_message(DisplayMessage::Item {
         label: "文件来源".into(),
         value: ctx.selection.into(),
     });
-    let edit_phase = build_edit_phase(ctx)?;
-    let has_changes = edit_phase.operation_count() != 0;
-    let mut paths: std::collections::HashSet<_> = ctx
+    if state.used_fallback {
+        plan.add_message(DisplayMessage::Detail {
+            label: "版本基准".into(),
+            value: "项目文件 (无 Git 标签)".into(),
+        });
+    }
+
+    let (edit, mut paths) = build_edit_phase(ctx)?;
+    plan.add_phase(edit);
+    let locks = lock_phase(&mut paths, &ctx.work_dir, args.jobs);
+    if !locks.is_empty() {
+        plan.add_phase(locks);
+    }
+
+    // 先完成所有校验，再把绝对路径转换成相对于工作目录的 Git 参数。
+    let mut selected: std::collections::HashSet<_> = ctx
         .config_files
         .iter()
         .map(|file| file.path.as_str())
         .collect();
-    for step in edit_phase.steps() {
-        // 锁文件和新建的 version.txt 没有经过清单探测，必须单独校验。
-        if let Step::Op(Operation::Git(GitOperation::Add { path, .. })) = step
-            && paths.insert(path.as_str())
-        {
+    for path in &paths {
+        if selected.insert(path.as_str()) {
             check_release_path(&ctx.work_dir, Path::new(path))?;
         }
     }
     if ctx.git_ctx.has_uncommitted_changes {
-        let paths: Vec<_> = paths.into_iter().collect();
-        crate::domain::git::release::check_pending_changes(&ctx.work_dir, &paths)?;
+        crate::domain::git::release::check_pending_changes(
+            &ctx.work_dir,
+            &selected.into_iter().collect::<Vec<_>>(),
+        )?;
     }
-    if !edit_phase.is_empty() {
-        plan.add_phase(edit_phase);
+    let mut local = Phase::new(if paths.is_empty() {
+        "创建标签"
+    } else {
+        "提交与标签"
+    });
+    for path in &paths {
+        let relative =
+            Path::new(path)
+                .strip_prefix(&ctx.work_dir)
+                .map_err(|_| AppError::InvalidInput {
+                    reason: format!("文件不在项目目录内 {path}"),
+                })?;
+        local.add(GitOperation::Add {
+            path: relative.to_string_lossy().replace('\\', "/"),
+            working_dir: ctx.work_dir.clone(),
+        });
     }
+    if !paths.is_empty() {
+        local.add(GitOperation::Commit {
+            message: state.commit_message.clone(),
+            working_dir: ctx.work_dir.clone(),
+        });
+    }
+    local.add(GitOperation::CreateTag {
+        tag: state.new_tag.clone(),
+        working_dir: ctx.work_dir.clone(),
+    });
+    plan.add_phase(local);
 
-    let git_phase = build_git_phase(args, &ctx.state, &ctx.git_ctx, has_changes);
-    if !git_phase.is_empty() {
-        plan.add_phase(git_phase);
+    let remotes = if args.skip_push {
+        vec![]
+    } else {
+        ctx.git_ctx.remote_names()
+    };
+    let count = remotes.len();
+    if count > 0 {
+        let mut push = Phase::new("推送远端");
+        // 每个远端是一条顺序执行的任务链，标签失败时该远端不再推送分支。
+        let tasks = remotes
+            .into_iter()
+            .map(|remote| {
+                vec![
+                    GitOperation::PushTag {
+                        remote: remote.to_owned(),
+                        tag: state.new_tag.clone(),
+                        working_dir: ctx.work_dir.clone(),
+                    }
+                    .into(),
+                    GitOperation::PushBranch {
+                        remote: remote.to_owned(),
+                        branch: state.current_branch.clone(),
+                        working_dir: ctx.work_dir.clone(),
+                    }
+                    .into(),
+                ]
+            })
+            .collect();
+        push.add_parallel(resolve_jobs(args.jobs, count), tasks);
+        plan.add_phase(push);
     }
-
+    if !args.dry_run {
+        plan.add_footer_message(DisplayMessage::Blank);
+        plan.add_footer_message(DisplayMessage::Success {
+            msg: if count == 0 {
+                format!("本地发布 {} / 未推送", state.new_tag)
+            } else {
+                format!("已发布 {} / {count} 个远端", state.new_tag)
+            },
+        });
+    }
     Ok(plan)
 }
 
-fn add_release_metadata(plan: &mut ExecutionPlan, args: &ReleaseArgs, state: &ReleaseGitState) {
-    plan.add_message(DisplayMessage::Item {
-        label: "当前版本".to_string(),
-        value: state.current_tag.clone(),
-    });
-    plan.add_message(DisplayMessage::Item {
-        label: "目标版本".to_string(),
-        value: state.new_tag.clone(),
-    });
-    if state.used_fallback {
-        // 首次发布或 tag 被删净时的常见情形，提醒用户基准值是猜出来的
-        plan.add_message(DisplayMessage::Warning {
-            msg: format!("无 git tag，使用文件版本 {} 作为基准", state.current_tag),
-        });
+// 从包管理器计划中分离串行暂存操作。相同或嵌套的工作目录可能共用依赖，保守串行。
+fn lock_phase(paths: &mut Vec<String>, root: &Path, jobs: usize) -> Phase {
+    let mut pending = Phase::new("锁文件");
+    add_lockfile_operations(
+        &mut pending,
+        root,
+        &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let mut locks = Phase::new("更新锁文件");
+    let mut tasks = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut overlap = false;
+    for step in pending.into_steps() {
+        match step {
+            Step::Msg(message) => locks.add_message(message),
+            Step::Op(Operation::Git(GitOperation::Add { path, .. })) => paths.push(path),
+            Step::Op(Operation::Shell(shell)) => {
+                let ShellOperation::Run { dir, .. } = &shell;
+                let dir = dir.as_deref().unwrap_or(root);
+                overlap |= dirs
+                    .iter()
+                    .any(|other| dir.starts_with(other) || other.starts_with(dir));
+                dirs.push(dir.to_path_buf());
+                tasks.push(vec![Operation::Shell(shell)]);
+            }
+            _ => unreachable!("锁文件计划仅包含包管理器、暂存与提示"),
+        }
     }
-    if args.message.is_some() {
-        plan.add_message(DisplayMessage::Detail {
-            label: "提交消息".to_string(),
-            value: state.commit_message.clone(),
-        });
-    }
+    let limit = if overlap {
+        1
+    } else {
+        resolve_jobs(jobs, tasks.len())
+    };
+    locks.add_parallel(limit, tasks);
+    locks
 }
 
-fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
-    let mut edit_phase = Phase::new("版本修改");
+fn build_edit_phase(ctx: &ReleaseContext) -> Result<(Phase, Vec<String>)> {
+    let mut changed_files = Vec::new();
+    let mut edit_phase = Phase::new("更新版本");
     let state = &ctx.state;
     let registry = &ctx.registry;
     if ctx.config_files.is_empty() {
@@ -274,17 +398,13 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
             .replace('\\', "/");
         edit_phase.add(EditOperation::WriteVersion {
             original: None,
-            description: format!("create {path}"),
+            description: "创建 version.txt".into(),
             path: path.clone(),
             content: format!("{}\n", state.new_tag.trim_start_matches('v')),
         });
-        edit_phase.add(GitOperation::Add {
-            path,
-            working_dir: ctx.work_dir.clone(),
-        });
+        changed_files.push(path);
     }
 
-    let mut changed_files = Vec::new();
     for file in &ctx.config_files {
         let file_path = &file.path;
         let editor = registry
@@ -306,7 +426,7 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
         edit_phase.add_message(DisplayMessage::Detail {
             label: relative.display().to_string(),
             value: format!(
-                "{} · {}",
+                "{} / {}",
                 file.kind,
                 file.version.as_deref().unwrap_or("首次补齐")
             ),
@@ -328,7 +448,7 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
             continue;
         }
 
-        let diffs = compute_line_diff(&relative.to_string_lossy(), original, &edited);
+        let diffs = compute_line_diff(original, &edited);
         edit_phase.add(EditOperation::WriteVersion {
             original: Some(original.clone()),
             path: file_path.clone(),
@@ -339,27 +459,17 @@ fn build_edit_phase(ctx: &ReleaseContext) -> Result<Phase> {
         for diff in diffs {
             edit_phase.add_message(diff);
         }
-        changed_files.push(file_path.as_str());
+        changed_files.push(file_path.clone());
     }
 
-    // 先写完所有清单，再让包管理器读取本地路径依赖，避免锁文件受清单顺序影响。
-    add_lockfile_operations(&mut edit_phase, &ctx.work_dir, &changed_files);
-    for file_path in changed_files {
-        edit_phase.add(GitOperation::Add {
-            path: file_path.to_owned(),
-            working_dir: PathBuf::from("."),
-        });
-    }
-
-    Ok(edit_phase)
+    Ok((edit_phase, changed_files))
 }
 
 // 版本替换不改变行数，按连续的改动行分段，预览中保留真实行号。
-fn compute_line_diff(file: &str, original: &str, edited: &str) -> Vec<DisplayMessage> {
+fn compute_line_diff(original: &str, edited: &str) -> Vec<DisplayMessage> {
     let old: Vec<_> = original.lines().collect();
     let new: Vec<_> = edited.lines().collect();
     let hunk = |start: usize, before: &[&str], after: &[&str]| DisplayMessage::Diff {
-        file: file.to_owned(),
         old_start: start + usize::from(!before.is_empty()),
         new_start: start + usize::from(!after.is_empty()),
         old_lines: before.iter().map(|s| s.to_string()).collect(),
@@ -398,46 +508,4 @@ fn compute_line_diff(file: &str, original: &str, edited: &str) -> Vec<DisplayMes
         diffs.push(hunk(start, &old[start..line], &new[start..line]));
     }
     diffs
-}
-
-fn build_git_phase(
-    args: &ReleaseArgs,
-    state: &ReleaseGitState,
-    ctx: &GitContext,
-    has_changes: bool,
-) -> Phase {
-    let mut git_phase = Phase::new("Git 提交推送");
-
-    // 这里的操作都以当前进程 cwd（"."）执行：文件参数是绝对路径，commit/tag 本来就作用于整个仓库，
-    // 因此 --no-root 时在子目录里执行也不会漏掉仓库根的改动
-    if has_changes {
-        git_phase.add(GitOperation::Commit {
-            message: state.commit_message.clone(),
-            working_dir: PathBuf::from("."),
-        });
-    }
-
-    // 没有文件改动就只补 tag（例如版本号已是目标值、或只想给当前 HEAD 打标）
-    git_phase.add(GitOperation::CreateTag {
-        tag: state.new_tag.clone(),
-        working_dir: PathBuf::from("."),
-    });
-
-    // 推送不分主次：每个 remote 都要拿到同一个 tag 与分支
-    if !args.skip_push {
-        for remote in ctx.remote_names() {
-            git_phase.add(GitOperation::PushTag {
-                remote: remote.to_string(),
-                tag: state.new_tag.clone(),
-                working_dir: PathBuf::from("."),
-            });
-            git_phase.add(GitOperation::PushBranch {
-                remote: remote.to_string(),
-                branch: state.current_branch.clone(),
-                working_dir: PathBuf::from("."),
-            });
-        }
-    }
-
-    git_phase
 }

@@ -56,25 +56,9 @@ impl CommandRunner {
             reason: "Failed to capture stderr".into(),
         })?;
 
-        let sink = crate::utils::output::current_sink();
-        let stdout_sink = sink.clone();
-        let stderr_sink = sink.clone();
-
-        // stdout/stderr 各起一个线程持续抽走，否则管道缓冲区写满会让子进程阻塞
-        let stdout_thread = thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            // 读到无效 UTF-8 或管道关闭即停止转发
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                crate::utils::output::emit_line(stdout_sink.as_ref(), &line);
-            }
-        });
-
-        let stderr_thread = thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                crate::utils::output::emit_line(stderr_sink.as_ref(), &line);
-            }
-        });
+        // 两路管道同时排空，遇到非 UTF-8 字节也继续读取，保留任务编号。
+        let stdout_thread = forward(stdout);
+        let stderr_thread = forward(stderr);
 
         let status = match context.timeout {
             Some(timeout) => wait_with_timeout(&mut child, timeout)?,
@@ -119,6 +103,22 @@ impl CommandRunner {
             Ok(cmd)
         }
     }
+}
+
+fn forward(pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle<()> {
+    use crate::utils::output;
+    let sink = output::current_sink();
+    let id = output::task_number();
+    thread::spawn(move || {
+        output::with_task(id, sink, || {
+            for bytes in BufReader::new(pipe)
+                .split(b'\n')
+                .map_while(std::result::Result::ok)
+            {
+                output::child_line(&String::from_utf8_lossy(&bytes));
+            }
+        })
+    })
 }
 
 /// 轮询等待子进程，超过 `timeout` 就杀掉进程树并返回 Timeout 错误

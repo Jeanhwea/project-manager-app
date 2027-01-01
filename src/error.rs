@@ -47,6 +47,9 @@ pub enum AppError {
     #[error("{resource}已存在: {name}")]
     AlreadyExists { resource: String, name: String },
 
+    #[error("发布未完成，失败操作 {operations}")]
+    ReleaseFailed { operations: String },
+
     #[error("非法输入: {reason}")]
     InvalidInput { reason: String },
 

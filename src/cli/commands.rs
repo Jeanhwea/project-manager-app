@@ -20,7 +20,7 @@ use crate::error::Result;
 // 将同一份手册编入二进制，安装后无需访问源码目录或网络。
 const GUIDE: &str = include_str!("../../docs/agent-guide.md");
 
-/// 根命令，除子命令外不接受其他参数
+/// 根命令与全局输出选项
 #[derive(Parser)]
 #[command(name = "pma")]
 #[command(about = "管理一个或多个 Git 仓库，支持同步代码、清理分支和发布版本")]
@@ -32,6 +32,13 @@ const GUIDE: &str = include_str!("../../docs/agent-guide.md");
 #[command(version)]
 #[command(styles = crate::cli::styles())]
 pub struct Cli {
+    #[arg(
+        short = 'v',
+        long,
+        global = true,
+        help = "同时在 stderr 显示本地 Git 查询命令"
+    )]
+    pub verbose: bool,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -101,6 +108,7 @@ pub enum Commands {
 
 /// 把解析后的子命令路由到对应实现，命令内部的失败统一以 `AppError` 上抛
 pub fn dispatch(cli: Cli) -> Result<()> {
+    crate::utils::command_line::set_verbose(cli.verbose);
     match cli.command {
         Commands::Guide => {
             crate::utils::output::message(GUIDE.trim_end());

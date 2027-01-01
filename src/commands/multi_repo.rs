@@ -30,6 +30,13 @@ pub struct RepoPathArgs {
         help = "搜索层数，起始目录算第 1 层，遇到仓库就停止下探"
     )]
     pub max_depth: usize,
+    #[arg(
+        short,
+        long,
+        default_value_t = 1,
+        help = "并行处理的仓库数，1 为串行，0 按 CPU 线程数选择"
+    )]
+    pub jobs: usize,
     #[arg(default_value = ".", help = "仓库或父目录，. 会先向上查找仓库根目录")]
     pub path: String,
 }
@@ -55,9 +62,9 @@ fn resolve_walker_path(path: &str) -> Result<std::path::PathBuf> {
     }
 }
 
-/// 串行执行（jobs = 1）
+/// 按仓库参数决定并发度。
 pub fn run_multi_repo_cmd(cmd: &(impl MultiRepo + Sync), repo_path: &RepoPathArgs) -> Result<()> {
-    run_multi_repo_cmd_with_jobs(cmd, repo_path, 1)
+    run_multi_repo_cmd_with_jobs(cmd, repo_path, repo_path.jobs)
 }
 
 /// 按 `jobs` 决定并发度执行；`jobs = 0` 表示按 CPU 核数自动决定
@@ -154,6 +161,7 @@ mod tests {
     fn repo_path_args(path: &Path) -> RepoPathArgs {
         RepoPathArgs {
             max_depth: 3,
+            jobs: 1,
             path: path.to_string_lossy().into_owned(),
         }
     }

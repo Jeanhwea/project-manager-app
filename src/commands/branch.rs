@@ -69,7 +69,7 @@ fn list_local_tracking_refs(
     output.lines().filter_map(parse_tracking_ref_line).collect()
 }
 
-/// 解析 git branch -r 的一行输出，跳过 `origin/HEAD -> origin/master` 这类符号引用
+/// 解析 git branch -r 的一行输出，跳过 `origin/HEAD → origin/master` 这类符号引用
 fn parse_tracking_ref_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() || line.contains("->") {
@@ -130,7 +130,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
     if c_count > 0 {
         plan.add_footer_message(DisplayMessage::Detail {
             label: "C 类".to_string(),
-            value: format!("删除 {} 条 → {}", c_count, ctx.to_delete.join(", ")),
+            value: format!("删除 {} 条 -> {}", c_count, ctx.to_delete.join(", ")),
         });
     }
     if d_count > 0 {
@@ -141,7 +141,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
             .collect();
         plan.add_footer_message(DisplayMessage::Detail {
             label: "D 类".to_string(),
-            value: format!("清除 {} 条 → {}", d_count, names.join(", ")),
+            value: format!("清除 {} 条 -> {}", d_count, names.join(", ")),
         });
     }
     if e_count > 0 {
@@ -151,7 +151,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
             .collect();
         plan.add_footer_message(DisplayMessage::Detail {
             label: "E 类".to_string(),
-            value: format!("清除 {} 条 → {}", e_count, names.join(", ")),
+            value: format!("清除 {} 条 -> {}", e_count, names.join(", ")),
         });
     }
     if b_count > 0 {
@@ -163,7 +163,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
         plan.add_footer_message(DisplayMessage::Detail {
             label: "B 类".to_string(),
             value: format!(
-                "{} {} 条 → {}",
+                "{} {} 条 -> {}",
                 action,
                 b_count,
                 ctx.unmerged_branches.join(", ")
@@ -174,7 +174,7 @@ fn add_clean_summary(plan: &mut ExecutionPlan, ctx: &BranchCleanContext, delete_
         plan.add_footer_message(DisplayMessage::Detail {
             label: "A 类".to_string(),
             value: format!(
-                "跳过 {} 条 → {}",
+                "跳过 {} 条 -> {}",
                 a_count,
                 ctx.protected_branches_to_skip.join(", ")
             ),
@@ -752,7 +752,7 @@ impl MultiRepo for BranchCleanArgs {
                 orphan_phase.add_message(DisplayMessage::Detail {
                     label: "D 类".to_string(),
                     value: format!(
-                        "{}/{} → ls-remote 未返回，{}，分类为 D 类孤儿分支",
+                        "{}/{} -> ls-remote 未返回，{}，分类为 D 类孤儿分支",
                         remote, branch, local_state
                     ),
                 });
@@ -777,7 +777,7 @@ impl MultiRepo for BranchCleanArgs {
                     e_phase.add_message(DisplayMessage::Detail {
                         label: "E 类".to_string(),
                         value: format!(
-                            "{}/{} → 已合并到保护分支且本地已删除，删除远端分支及跟踪引用",
+                            "{}/{} -> 已合并到保护分支且本地已删除，删除远端分支及跟踪引用",
                             remote, branch
                         ),
                     });
@@ -789,7 +789,7 @@ impl MultiRepo for BranchCleanArgs {
                 } else {
                     e_phase.add_message(DisplayMessage::Detail {
                         label: "E 类".to_string(),
-                        value: format!("{}/{} → 远端不存在，仅删除本地跟踪引用", remote, branch),
+                        value: format!("{}/{} -> 远端不存在，仅删除本地跟踪引用", remote, branch),
                     });
                 }
                 e_phase.add(GitOperation::DeleteRemoteTrackingBranch {

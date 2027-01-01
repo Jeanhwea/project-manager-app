@@ -80,7 +80,7 @@ impl MultiRepo for StatusArgs {
     }
 }
 
-/// `pma status` 入口；按仓库串行执行
+/// `pma status` 入口；按仓库执行
 pub fn run(args: StatusArgs) -> Result<()> {
     crate::commands::run_multi_repo_cmd(&args, &args.repo_path)
 }

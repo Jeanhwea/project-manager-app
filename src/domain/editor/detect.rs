@@ -200,7 +200,7 @@ fn inspect(
     let version = matches!(parsed, Cow::Borrowed(_)).then(|| parsed[range].to_owned());
     let mut kind = file_kind(&path, &content).to_owned();
     for (label, value) in location.build_numbers(&parsed) {
-        kind.push_str(&format!(" · {label} {value}"));
+        kind.push_str(&format!(" / {label} {value}"));
     }
     Ok(Some(ReleaseFile {
         path: path

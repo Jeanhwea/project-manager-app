@@ -22,7 +22,6 @@ pub enum DisplayMessage {
         value: String,
     },
     Diff {
-        file: String,
         old_start: usize,
         new_start: usize,
         old_lines: Vec<String>,
@@ -47,6 +46,11 @@ pub enum DisplayMessage {
 pub enum Step {
     Op(Operation),
     Msg(DisplayMessage),
+    /// 仅供明确互相独立的任务使用，每个任务内部仍按顺序执行。
+    Parallel {
+        jobs: usize,
+        tasks: Vec<Vec<Operation>>,
+    },
 }
 
 /// 往编排对象里追加操作/消息的统一抽象，`Phase` 与 `ExecutionPlan` 都实现它
@@ -98,6 +102,24 @@ impl Phase {
     pub fn add(&mut self, op: impl Into<Operation>) {
         self.steps.push(Step::Op(op.into()));
         self.operation_count += 1;
+    }
+
+    /// 并发度为 1 或只有一个任务时沿用串行的输出与错误处理。
+    pub fn add_parallel(&mut self, jobs: usize, tasks: Vec<Vec<Operation>>) {
+        let jobs = jobs.min(tasks.len());
+        if jobs <= 1 {
+            for op in tasks.into_iter().flatten() {
+                self.add(op);
+            }
+        } else {
+            self.operation_count += tasks.iter().map(Vec::len).sum::<usize>();
+            self.steps.push(Step::Parallel { jobs, tasks });
+        }
+    }
+
+    /// 供计划编排时分离并发刷新和串行暂存。
+    pub fn into_steps(self) -> Vec<Step> {
+        self.steps
     }
 
     pub fn add_message(&mut self, msg: DisplayMessage) {

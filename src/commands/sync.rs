@@ -1,5 +1,5 @@
 //! 批量同步目录下的 Git 仓库：`pma sync` 对每个仓库依次做
-//! 「可选地 checkout 其它分支并 pull → pull 当前分支 → fetch tags → push 分支与 tag」。
+//! 「可选地 checkout 其它分支并 pull -> pull 当前分支 -> fetch tags -> push 分支与 tag」。
 //! 是否推送取决于 remote 类型与配置；仓库之间可由 `-j` 并发执行，单个仓库由 `--timeout` 限时。
 //!
 //! 拉取前先用 `git ls-remote --heads` 取远端真实分支表，避免本地残留的 tracking ref
@@ -64,13 +64,6 @@ pub struct SyncArgs {
         help = "首次操作失败时停止当前仓库的同步，其他仓库继续"
     )]
     pub fail_fast: bool,
-    #[arg(
-        long,
-        short,
-        default_value = "1",
-        help = "并行同步的仓库数，1 为串行，0 按 CPU 线程数选择"
-    )]
-    pub jobs: usize,
     #[arg(
         long,
         default_value = "30",
@@ -303,12 +296,12 @@ impl MultiRepo for SyncArgs {
         let skipped = count_skipped_pulls(plan);
         if plan.dry_run() {
             output::info(&format!(
-                "[DRY] 同步汇总: 跳过 {} 条拉取 (远端无对应分支)",
+                "同步预览 / 跳过 {} 条拉取 (远端无对应分支)",
                 skipped
             ));
         } else {
             output::info(&format!(
-                "同步汇总: 完成 {} 条操作 · 跳过 {} 条拉取 (远端无对应分支) · 失败降级 {} 条",
+                "同步汇总 / 完成 {} 条操作 / 跳过 {} 条拉取 (远端无对应分支) / 失败降级 {} 条",
                 result.executed_count(),
                 skipped,
                 result.warning_count()
@@ -321,7 +314,7 @@ impl MultiRepo for SyncArgs {
 
 /// 批量同步入口；`jobs` 直接透传给遍历骨架决定并发度
 pub fn run(args: SyncArgs) -> Result<()> {
-    crate::commands::run_multi_repo_cmd_with_jobs(&args, &args.repo_path, args.jobs)
+    crate::commands::run_multi_repo_cmd_with_jobs(&args, &args.repo_path, args.repo_path.jobs)
 }
 
 impl SyncArgs {
@@ -442,6 +435,7 @@ mod tests {
         SyncArgs {
             repo_path: RepoPathArgs {
                 max_depth: 3,
+                jobs: 1,
                 path: ".".to_string(),
             },
             remote: None,
@@ -449,7 +443,6 @@ mod tests {
             all_branches: false,
             dry_run: false,
             fail_fast: false,
-            jobs: 1,
             timeout,
         }
     }

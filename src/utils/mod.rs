@@ -1,6 +1,7 @@
 //! 通用工具集合：终端输出（`output`）、路径规整（`path`）、外部命令探测（`process`），
 //! 以及一些与具体模块无关的小函数。
 
+pub mod command_line;
 pub mod output;
 pub mod path;
 pub mod process;
