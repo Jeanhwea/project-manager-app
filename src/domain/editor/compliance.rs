@@ -285,3 +285,15 @@ fn static_fields_keep_comments_examples_and_nested_resource_versions() {
         check_edit(file, source, &source.replace("1.0.0", "10.0.0"));
     }
 }
+
+#[test]
+fn changed_or_unexpected_files_survive_stale_release_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("version.txt");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "manual").unwrap();
+    assert!(write_version(path, Some("1.0.0"), "1.0.1").is_err());
+    assert!(write_version(path, None, "1.0.1").is_err());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "manual");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

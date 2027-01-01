@@ -212,6 +212,29 @@ pub fn subproject_files(root: &Path, names: &[String]) -> super::Result<Vec<Stri
         .collect())
 }
 
+/// 避免一次普通 git commit 同时提交用户暂存的改动或夹带版本文件中的其他编辑。
+pub fn check_pending_changes(root: &Path, paths: &[&str]) -> crate::error::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let runner = GitCommandRunner::new();
+    let staged = runner.run_local(&["diff", "--cached", "--name-only"], Some(root))?;
+    if !staged.is_empty() {
+        return Err(crate::error::AppError::InvalidInput {
+            reason: format!("已有暂存改动，发版会一并提交，请先处理：{staged}"),
+        });
+    }
+    let mut args = vec!["--literal-pathspecs", "diff", "--name-only", "--"];
+    args.extend_from_slice(paths);
+    let pending = runner.run_local(&args, Some(root))?;
+    if !pending.is_empty() {
+        return Err(crate::error::AppError::InvalidInput {
+            reason: format!("待发布文件有未提交的改动，请先处理：{pending}"),
+        });
+    }
+    Ok(())
+}
+
 /// 判断文件是否被 .gitignore 忽略；取不到文件名或父目录时保守返回 false
 pub fn is_gitignored(file_path: &Path) -> bool {
     let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {

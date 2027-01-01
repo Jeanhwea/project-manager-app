@@ -39,11 +39,10 @@ impl VersionLocation {
 
     /// 用解析器借用的原文切片定位字面量，避免按值搜索命中同名依赖或注释。
     pub(super) fn literal(content: &str, value: &str, name: &str) -> Result<Self> {
+        // v 前缀属于文件格式，替换时只触碰其后的版本。
+        let value = value.strip_prefix('v').unwrap_or(value);
         if let Some(range) = range_of(content, value)
-            && value
-                .strip_prefix('v')
-                .unwrap_or(value)
-                .starts_with(|c: char| c.is_ascii_digit())
+            && value.starts_with(|c: char| c.is_ascii_digit())
             && value
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b".-+_!".contains(&c))
@@ -66,6 +65,18 @@ impl VersionLocation {
             .iter()
             .find(|f| f.kind == FieldKind::Version)
             .map(|f| f.range.clone())
+    }
+
+    /// 预览只列出实际可编辑的构建号，忽略由脚本生成的值。
+    pub(super) fn build_numbers<'a>(&'a self, content: &'a str) -> impl Iterator<Item = (&'static str, &'a str)> {
+        self.fields.iter().filter_map(move |field| {
+            let label = match field.kind {
+                FieldKind::Version => return None,
+                FieldKind::Android => "Android 构建号",
+                FieldKind::Apple => "Apple 构建号",
+            };
+            Some((label, content.get(field.range.clone())?))
+        })
     }
 
     /// 在生成任何改动前检查所有范围，版本未变时也不递增构建号。
