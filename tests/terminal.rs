@@ -28,12 +28,20 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn sections(log: &str) -> (&str, &str) {
+    // 原始错误日志可能含空行或代码围栏，只检查错误详情之前的布局。
+    let layout = log
+        .split_once("\nERROR  ")
+        .map_or(log, |(before, _)| before);
     assert!(
-        !log.lines()
+        !layout
+            .lines()
             .any(|line| line.starts_with('#') || line == "```text" || line.starts_with("- ")),
         "{log}"
     );
-    assert!(!log.contains("命令 `pma") && !log.contains("\n\n"), "{log}");
+    assert!(
+        !layout.contains("命令 `pma") && !layout.contains("\n\n"),
+        "{log}"
+    );
     let marker = if log.starts_with("~~>") { "~~>" } else { "==>" };
     let heading = format!("{marker} 汇总  ");
     assert_eq!(log.matches(&heading).count(), 1, "{log}");
@@ -466,7 +474,7 @@ fn remote_query_failure_and_skip_do_not_become_successful_syncs() {
         assert!(summary.contains("失败 1 / 跳过 1"), "{summary}");
         assert!(summary.contains("远端查询失败 1/1"));
         assert_eq!(summary.matches("git ls-remote --heads origin").count(), 1);
-        assert!(summary.contains("missing.git") && summary.contains("退出码"));
+        assert!(summary.contains("missing.git") && summary.contains("\n退出码"));
         assert!(!summary.contains("OK  "));
     }
 }
