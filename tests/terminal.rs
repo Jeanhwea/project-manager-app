@@ -120,6 +120,13 @@ fn serial_and_parallel_scans_list_all_repositories_before_work() {
         }
         names.sort();
         assert_eq!(names, ["api", "my tools"]);
+        if jobs != "1" {
+            let first = log.find("INFO  进度 1/2").unwrap();
+            let last = log.find("INFO  进度 2/2").unwrap();
+            assert!(log.find("==> 1/2 ").unwrap() < last);
+            assert!(log.find("==> 2/2 ").unwrap() < last);
+            assert!(first < last, "{log}");
+        }
     }
 }
 

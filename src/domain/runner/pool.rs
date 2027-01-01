@@ -162,13 +162,13 @@ fn process_repo_buffered<C: MultiRepo>(
     };
 
     let lines = output::capture_finish();
-    let done = progress.complete();
-    let count = output::ProgressCount {
-        done,
-        total,
-        in_flight: progress.in_flight(),
-    };
-    output::flush_block(&lines, Some(count));
+    output::flush_block(&lines, || {
+        Some(output::ProgressCount {
+            done: progress.complete(),
+            total,
+            in_flight: progress.in_flight(),
+        })
+    });
 
     RepoOutcome {
         path: repo_path.to_path_buf(),

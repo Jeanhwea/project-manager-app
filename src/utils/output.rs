@@ -177,11 +177,13 @@ pub fn format_progress(done: usize, total: usize, in_flight: usize) -> String {
 }
 
 /// 把若干行已攒下的输出连同可选的进度行一次性写出（持短暂的输出锁）
-pub fn flush_block(lines: &[String], progress: Option<ProgressCount>) {
+pub fn flush_block(lines: &[String], progress: impl FnOnce() -> Option<ProgressCount>) {
+    // 完成计数和写出同一块日志共用锁，防止后完成的线程抢先打印导致进度倒退。
+    let _guard = output_lock();
+    let progress = progress();
     if lines.is_empty() && progress.is_none() {
         return;
     }
-    let _guard = output_lock();
     let mut stdout = std::io::stdout().lock();
     for line in lines {
         let _ = writeln!(stdout, "{}", line);
@@ -368,28 +370,26 @@ mod tests {
     // 这几组只验证在不同 sink/progress 组合下不 panic，并检查输出行本身
     #[test]
     fn test_flush_block_writes_lines() {
-        flush_block(&["line one".to_string(), "line two".to_string()], None);
-        flush_block(&[], None);
+        flush_block(&["line one".to_string(), "line two".to_string()], || None);
+        flush_block(&[], || None);
     }
 
     #[test]
     fn test_flush_block_with_progress_writes_progress_line() {
-        flush_block(
-            &["repo block".to_string()],
+        flush_block(&["repo block".to_string()], || {
             Some(ProgressCount {
                 done: 2,
                 total: 6,
                 in_flight: 2,
-            }),
-        );
-        flush_block(
-            &[],
+            })
+        });
+        flush_block(&[], || {
             Some(ProgressCount {
                 done: 6,
                 total: 6,
                 in_flight: 0,
-            }),
-        );
+            })
+        });
     }
 
     #[test]
