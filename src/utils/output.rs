@@ -2,7 +2,7 @@
 //! 除常规打印外还提供 capture 机制——把本线程的输出收集到 `Vec<String>`，
 //! 供并行任务先攒后打（避免多仓库输出互相穿插）和测试断言使用。
 
-use colored::Colorize;
+use colored::{Color, Colorize};
 use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -10,12 +10,54 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_width::UnicodeWidthStr;
 
 const LABEL_WIDTH: usize = 8;
+const PREVIEW: &str = "~~>";
+
 /// 在管道、CI、基础终端及显式禁色时只输出普通文本。
 pub fn plain_terminal() -> bool {
     !std::io::stdout().is_terminal()
         || std::env::var_os("NO_COLOR").is_some()
         || std::env::var_os("CI").is_some()
         || std::env::var("TERM").is_ok_and(|term| term.eq_ignore_ascii_case("dumb"))
+}
+
+/// 标准输出和错误流共享状态词与颜色，只有标签本身着色。
+#[derive(Clone, Copy)]
+pub enum Status {
+    Success,
+    Warning,
+    Error,
+    Info,
+    Skip,
+}
+
+impl Status {
+    fn label(self, color: bool) -> String {
+        let (name, fg) = match self {
+            Self::Success => ("OK", Color::Green),
+            Self::Warning => ("WARN", Color::Yellow),
+            Self::Error => ("ERROR", Color::Red),
+            Self::Info => ("INFO", Color::Cyan),
+            Self::Skip => ("SKIP", Color::Yellow),
+        };
+        if color {
+            name.color(fg).bold().to_string()
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn print(self, msg: &str) {
+        print_line(&format!(
+            "{}  {}",
+            self.label(true),
+            super::command_line::redact(msg)
+        ));
+    }
+
+    /// stderr 可能被单独重定向，不能只依赖 stdout 的终端检测。
+    pub fn stderr_label(self) -> String {
+        self.label(std::io::stderr().is_terminal())
+    }
 }
 
 /// 输出捕获容器：线程安全，可被并行任务共享后由主线程统一 flush
@@ -146,7 +188,7 @@ pub fn flush_block(lines: &[String], progress: Option<ProgressCount>) {
     let mut stdout = std::io::stdout().lock();
     if let Some(progress) = &progress {
         let text = format_progress(progress.done, progress.total, progress.in_flight);
-        let _ = writeln!(stdout, "{}  {text}", "INFO".cyan().bold());
+        let _ = writeln!(stdout, "{}  {text}", Status::Info.label(true));
     }
     for line in lines {
         let _ = writeln!(stdout, "{}", line);
@@ -188,19 +230,15 @@ pub fn command(cmd: &str) {
 }
 
 pub fn dry_command(cmd: &str) {
-    print_line(&format!("    {} {cmd}", ">".magenta().bold()));
+    print_line(&format!("    {} {cmd}", PREVIEW.magenta().bold()));
 }
 
 pub fn success(msg: &str) {
-    print_line(&format!("{}  {msg}", "OK".green().bold()));
+    Status::Success.print(msg);
 }
 
 pub fn error(msg: &str) {
-    print_line(&format!(
-        "{}  {}",
-        "ERROR".red().bold(),
-        super::command_line::redact(msg)
-    ));
+    Status::Error.print(msg);
 }
 
 /// 把一个错误的 `source()` 链按 caused by 逐级打印
@@ -214,11 +252,7 @@ pub fn error_chain(err: &(impl std::error::Error + ?Sized)) {
 }
 
 pub fn warning(msg: &str) {
-    print_line(&format!(
-        "{}  {}",
-        "WARN".yellow().bold(),
-        super::command_line::redact(msg)
-    ));
+    Status::Warning.print(msg);
 }
 
 pub fn not_found(msg: &str) {
@@ -226,11 +260,11 @@ pub fn not_found(msg: &str) {
 }
 
 pub fn info(msg: &str) {
-    print_line(&format!("{}  {msg}", "INFO".cyan().bold()));
+    Status::Info.print(msg);
 }
 
 pub fn skip(msg: &str) {
-    print_line(&format!("{}  {msg}", "SKIP".yellow().bold()));
+    Status::Skip.print(msg);
 }
 
 pub fn item(label: &str, value: &str) {
@@ -262,7 +296,7 @@ pub fn added_line(s: &str) {
 }
 
 pub fn dry_run_header(msg: &str) {
-    print_line(&format!("{}  {msg}", "DRY".magenta().bold()));
+    print_line(&format!("{} {msg}", PREVIEW.magenta().bold()));
 }
 
 fn pad_label(label: &str) -> String {

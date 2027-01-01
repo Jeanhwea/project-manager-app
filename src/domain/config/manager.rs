@@ -1,6 +1,7 @@
 //! 配置文件的路径解析、加载与缓存，以及旧版 `~/.pma.toml` 的一次性迁移。
 
 use super::schema::{AppConfig, GitlabConfig};
+use crate::utils::output::Status;
 use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -19,7 +20,8 @@ fn load_toml_config<T: Default + serde::de::DeserializeOwned>(
             Ok(config) => config,
             Err(e) => {
                 eprintln!(
-                    "警告: {}配置文件解析失败 ({}): {}",
+                    "{}  {}配置文件解析失败 ({}): {}",
+                    Status::Warning.stderr_label(),
                     label,
                     path.display(),
                     e
@@ -29,7 +31,8 @@ fn load_toml_config<T: Default + serde::de::DeserializeOwned>(
         },
         Err(e) => {
             eprintln!(
-                "警告: 无法读取{}配置文件 ({}): {}",
+                "{}  无法读取{}配置文件 ({}): {}",
+                Status::Warning.stderr_label(),
                 label,
                 path.display(),
                 e
@@ -113,7 +116,11 @@ impl ConfigManager {
             && std::fs::write(&new_path, new_content).is_ok()
         {
             let _ = std::fs::remove_file(&legacy_path);
-            eprintln!("已将旧配置文件迁移到 {}", new_path.display());
+            eprintln!(
+                "{}  已将旧配置文件迁移到 {}",
+                Status::Info.stderr_label(),
+                new_path.display()
+            );
         }
     }
 }

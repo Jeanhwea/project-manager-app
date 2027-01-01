@@ -40,10 +40,10 @@ fn plain_preview_real_commands_and_verbose_json() {
     );
     let preview = run(root, PMA, &["re", "--dry-run"]);
     assert!(
-        preview.contains("DRY  ") && preview.contains("v1.2.3 -> v1.2.4"),
+        preview.starts_with("~~> 仅预览 / 4 项操作") && preview.contains("v1.2.3 -> v1.2.4"),
         "{preview}"
     );
-    assert!(preview.contains(r#"> git add -- "my game/package.json""#));
+    assert!(preview.contains(r#"~~> git add -- "my game/package.json""#));
     assert!(
         !preview.contains("OK  ") && !preview.contains("diff --git") && !preview.contains('\x1b')
     );
@@ -59,7 +59,7 @@ fn plain_preview_real_commands_and_verbose_json() {
         assert_eq!(actual.matches(cmd).count(), 1, "{actual}");
     }
     assert!(actual.contains("OK  本地发布 v1.2.4 / 未推送"), "{actual}");
-    assert!(!actual.contains("git push"));
+    assert!(!actual.contains("git push") && !actual.contains("~~>"));
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn two_digit_remote_numbers_are_global_and_serial_mode_has_no_numbers() {
     let parallel = run(root, PMA, &["re", "-j", "3", "--dry-run"]);
     assert!(parallel.contains("并发 3 / 12 个任务"), "{parallel}");
     for index in 1..=12 {
-        let prefix = format!("    {index:>2} | > git push r{index:02}");
+        let prefix = format!("    {index:>2} | ~~> git push r{index:02}");
         assert!(parallel.contains(&format!("{prefix} v1.2.4")), "{parallel}");
         assert!(parallel.contains(&format!("{prefix} master")), "{parallel}");
     }
@@ -160,11 +160,12 @@ fn narrow_plain_terminals_preserve_full_command_text() {
             .env("CLICOLOR_FORCE", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env(key, value)
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
         let log = String::from_utf8(out.stdout).unwrap();
         assert!(log.contains(long.trim()) && !log.contains('\x1b'), "{log}");
-        assert!(!log.contains("[DRY]") && !log.contains('▸'));
+        assert!(!log.contains("DRY") && !log.contains('▸'));
     }
 }
 
@@ -176,7 +177,11 @@ fn lockfile_jobs_run_before_staging_and_use_their_own_directories() {
         let path = root.join(name);
         fs::create_dir_all(path.join("src")).unwrap();
         fs::write(path.join("src/lib.rs"), "").unwrap();
-        fs::write(path.join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='1.2.3'\nedition='2021'\n")).unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='1.2.3'\nedition='2021'\n"),
+        )
+        .unwrap();
         run(&path, "cargo", &["generate-lockfile", "--offline"]);
     }
     git(root, &["add", "."]);
@@ -186,7 +191,11 @@ fn lockfile_jobs_run_before_staging_and_use_their_own_directories() {
     for (index, name) in [(1, "api"), (2, "tools")] {
         let cmd = format!("{index} | $ (cd {name} && cargo update --package {name})");
         assert!(log.find(&cmd).is_some_and(|pos| pos < stage), "{log}");
-        assert!(fs::read_to_string(root.join(name).join("Cargo.lock")).unwrap().contains("1.2.4"));
+        assert!(
+            fs::read_to_string(root.join(name).join("Cargo.lock"))
+                .unwrap()
+                .contains("1.2.4")
+        );
     }
     assert!(git(root, &["status", "--porcelain"]).is_empty());
 }

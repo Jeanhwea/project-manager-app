@@ -39,7 +39,8 @@ fn main() -> ExitCode {
 fn render_error_chain<W: Write>(err: &AppError, w: &mut W) {
     let _ = writeln!(
         w,
-        "ERROR  {}",
+        "{}  {}",
+        utils::output::Status::Error.stderr_label(),
         utils::command_line::redact(&err.to_string())
     );
     let mut current: Option<&dyn Error> = err.source();
